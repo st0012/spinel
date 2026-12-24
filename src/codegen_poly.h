@@ -190,6 +190,6 @@ int  poly_is_cls_reflect_name(const char *name);
 int  poly_key_cls0(Compiler *c, int call, const char *name, int argc, int kwh, int pos_argc, int splat_a);
 int  poly_key_prim(Compiler *c, int call, const char *name, int argc, int kwh, int pos_argc, int splat_a);
 int  emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKind ret, int tv, int tr,
-                            int *blk_tmp0, Buf *b);
+                            int *blk_tmp0, int recv, const PolySpecials0 *ps, unsigned form, Buf *b);
 
 #endif

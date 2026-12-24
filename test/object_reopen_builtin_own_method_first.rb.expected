@@ -1,0 +1,9 @@
+["r", "m", "own", "omsg", "omsg", "omsg"]
+["1", "2.5", "s", "str", "", "true", "O", "[1]", "{a: 1}"]
+[2, 3, 1, 2, :ol, :ol]
+[2, 2, :ks, :ks]
+[Float, Symbol]
+[1, 5, :obj_first]
+"viam"
+"omsg"
+[8, 8, :ks, :ks]

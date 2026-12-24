@@ -1421,6 +1421,35 @@ static void emit_poly_obj_default_own_guard(Compiler *c, int id, const char *nam
   buf_puts(b, "break; } ");
 }
 
+/* A builtin value whose class answers the name ahead of Object (Integer#to_s, Exception#message, Random#rand,
+   Struct#length), and an object of a program class under such a builtin, reaches the default arm too: no class
+   arm takes it. CRuby's lookup finds the builtin's method before the Object or Kernel reopening's, so the arm
+   gives such a value the dispatch's builtin answer, as with no reopening, by the class test a send split asks
+   (emit_owner_class_test) and the builtin defaults in a switch of its own on the same key. Written ahead of the
+   arm's statement; nothing where no such class can reach the receiver. */
+static int g_obj_bi_busy = -1;   /* (the call whose builtin defaults are being written: no second guard inside) */
+static void emit_poly_obj_default_builtin_guard(Compiler *c, int id, int recv, const char *name, const PolySpecials0 *ps,
+                                                unsigned form, TyKind ret, int tv, int tr, Buf *b) {
+  /* (into a boxed result slot only: the builtin's answer is boxed by its C type there, as a send split's builtin arm
+     is, SP_BI_BOX; a scalar slot holds the Object method's type) */
+  if (!ps || recv < 0 || g_obj_bi_busy == id || ret != TY_POLY) return;
+  Buf t = {0};
+  if (!emit_owner_class_test(c, recv, name, tv, 1, &t)) { free(t.p); return; }
+  int sv = g_obj_bi_busy;
+  g_obj_bi_busy = id;
+  Buf d = {0};
+  int sv_split = g_arm.send_split;
+  g_arm.send_split = id;
+  int done = emit_poly_defaults0(c, id, recv, name, ps, ret, tv, tr, 0, &d);
+  emit_poly_last_default(c, id, recv, name, 0, NULL, NULL, NULL, NULL, ret, tv, tr, done, &d);
+  g_arm.send_split = sv_split;
+  g_obj_bi_busy = sv;
+  buf_printf(b, "if (%s) { switch (", t.p);
+  emit_poly_plan_key(c, id, form, tv, name, b);
+  buf_printf(b, ") {%s} break; } ", d.p ? d.p : "");
+  free(t.p); free(d.p);
+}
+
 /* The Object reopening's method of the name, as a zero-argument poly
    dispatch's `default:` arm (any receiver no class arm took): through its
    proc form with the call's block, plainly, or an arity refusal. 1 when the
@@ -1428,7 +1457,7 @@ static void emit_poly_obj_default_own_guard(Compiler *c, int id, const char *nam
    form needs it. A class value takes the guard ahead of each form
    (emit_poly_obj_default_class_guard). */
 int emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKind ret, int tv, int tr,
-                           int *blk_tmp0, Buf *b) {
+                           int *blk_tmp0, int recv, const PolySpecials0 *ps, unsigned form, Buf *b) {
   const NodeTable *nt = c->nt;
   int done = 0;
   { int obj_cls = comp_core_class(c, CORE_OBJECT);
@@ -1463,6 +1492,7 @@ int emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKi
         TyKind pr = repr_method_ret_ty(&c->scopes[obj_pf]);
         buf_puts(b, " default: ");
         emit_poly_obj_default_class_guard(c, id, name, tv, b); emit_poly_obj_default_own_guard(c, id, name, argc, ret, tv, tr, b);
+        emit_poly_obj_default_builtin_guard(c, id, recv, name, ps, form, ret, tv, tr, b);
         int pconv = PC_SAME;
         if (method_is_void(&c->scopes[obj_pf])) { buf_puts(b, oc.p); pconv = PC_VOID; }
         else {
@@ -1531,6 +1561,7 @@ int emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKi
         const char *ocall = ob.p;
         buf_puts(b, " default: ");
         emit_poly_obj_default_class_guard(c, id, name, tv, b); emit_poly_obj_default_own_guard(c, id, name, argc, ret, tv, tr, b);
+        emit_poly_obj_default_builtin_guard(c, id, recv, name, ps, form, ret, tv, tr, b);
         if (apre.p && apre.p[0]) { buf_puts(b, "{ "); buf_puts(b, apre.p); }
         int pconv = PC_SAME;
         if (method_is_void(&c->scopes[fill_mi])) { buf_puts(b, ocall); pconv = PC_VOID; }
@@ -1561,6 +1592,7 @@ int emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKi
       else { char oexp[600];
         if (poly_arm_refuses_none(c, obj_mi, oexp, sizeof oexp)) {
           buf_puts(b, " default: "); emit_poly_obj_default_class_guard(c, id, name, tv, b); emit_poly_obj_default_own_guard(c, id, name, argc, ret, tv, tr, b);
+          emit_poly_obj_default_builtin_guard(c, id, recv, name, ps, form, ret, tv, tr, b);
           emit_poly_arity_raise(b, oexp); buf_puts(b, " break;");
           done = 1;
           if (g_plan_check) pa_observe(PA_ARITY, PA_KEY_DEFAULT, obj_mi, TY_UNKNOWN, PC_VOID);

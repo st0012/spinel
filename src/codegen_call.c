@@ -3147,7 +3147,7 @@ int emit_poly_cls_value_prearm(Compiler *c, int id, const char *name, int argc,
        value that is no record class answers that: cls_record_obj_fallback) */
     Buf ob = {0};
     int bt = blk_tmp;
-    if (cls_record_obj_fallback(c, id, name) && emit_poly_obj_default0(c, id, name, argc, ret, tv, tr, &bt, &ob) &&
+    if (cls_record_obj_fallback(c, id, name) && emit_poly_obj_default0(c, id, name, argc, ret, tv, tr, &bt, -1, NULL, 0, &ob) &&
         ob.p && strncmp(ob.p, " default: ", 10) == 0)
       buf_printf(b, " default: if (sp_cls_record_p(_t%d, %d)) { _t%d = %s; break; }%s", tv, kwp, tr, ans, ob.p + 9);
     else
@@ -12733,7 +12733,7 @@ int emit_poly_method_dispatch(Compiler *c, int id, Buf *b) {
          the next call on it segfaulted (ruby/spec's mspec `should` proxy on
          a case/when result -- 133 of the harness's ERROR examples). */
       if (g_plan_check) pa_resume(pa_frame0);
-      int obj_default_done = emit_poly_obj_default0(c, id, name, argc, ret, tv, tr, &blk_tmp0, b);
+      int obj_default_done = emit_poly_obj_default0(c, id, name, argc, ret, tv, tr, &blk_tmp0, recv, &ps, form, b);
       if (g_plan_check) pa_resume(pa_frame0);
       obj_default_done = emit_poly_defaults0(c, id, recv, name, &ps, ret, tv, tr, obj_default_done, b);
       if (g_plan_check) pa_resume(pa_frame0);
