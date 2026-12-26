@@ -535,6 +535,28 @@ static Buf lazy_count_buf(Compiler *c, int node) {
   emit_int_expr(c, node, &b);
   return b;
 }
+/* take(n), drop(n) and first(n) raise CRuby's ArgumentError for a negative
+   count, whatever the stages ahead of them are: `lazy.take(-1)` */
+static void lazy_count_sign_check(int t, const char *verb) {
+  emit_indent(g_pre, g_indent);
+  buf_printf(g_pre, "if (_t%d < 0) sp_raise_cls(\"ArgumentError\", \"attempt to %s negative size\");\n", t, verb);
+}
+/* with_index's offset: an Integer is the first index, and nil is 0. CRuby
+   pairs the first element with any other offset as it is (2.7, then 3, 4)
+   once the offset converts as NUM2LONG does: that keeps no sp_int, so it
+   raises NotImplementedError after the conversion (which raises CRuby's
+   TypeError or RangeError for an offset that does not convert). */
+static Buf lazy_offset_buf(Compiler *c, int node) {
+  if (repr_as_ty(c, node) == TY_INT) return expr_buf(c, node);
+  Buf vb = {0}, b = {0};
+  emit_boxed(c, node, &vb);
+  buf_printf(&b, "({ sp_RbVal _wo = %s; _wo.tag == SP_TAG_NIL ? (sp_int)0 : _wo.tag == SP_TAG_INT ? _wo.v.i : "
+                 "((void)sp_poly_arg_int_chk(_wo), sp_raise_cls(\"NotImplementedError\", "
+                 "\"a lazy with_index offset that is not an Integer or nil\"), (sp_int)0); })",
+             vb.p ? vb.p : "sp_box_nil()");
+  free(vb.p);
+  return b;
+}
 /* (int-range | int-array).lazy.<map/select/reject/filter/take_while...>
    .{first(n) | take(n) | to_a | force}: fuse the whole lazy chain into one int
    loop collecting into an sp_IntArray, short-circuiting at the terminal count.
@@ -816,7 +838,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
     if (ops[oi].kind == OP_WITHINDEX) {
       ops[oi].cnt = ++g_tmp; emit_indent(g_pre, g_indent);
       Buf ob; memset(&ob, 0, sizeof ob);
-      if (ops[oi].arg >= 0) { Buf t = lazy_count_buf(c, ops[oi].arg); buf_puts(&ob, t.p ? t.p : "0"); free(t.p); }
+      if (ops[oi].arg >= 0) { Buf t = lazy_offset_buf(c, ops[oi].arg); buf_puts(&ob, t.p ? t.p : "0"); free(t.p); }
       buf_printf(g_pre, "sp_int _t%d = %s;\n", ops[oi].cnt, ob.p ? ob.p : "0");
       free(ob.p);
       continue;
@@ -836,6 +858,10 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
     ops[oi].cnt = ++g_tmp; emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "sp_int _t%d = 0;\n", ops[oi].cnt);
   }
+  /* (in the chain's order, source first: ops runs from the terminal back) */
+  for (int oi = nops - 1; oi >= 0; oi--)
+    if (ops[oi].kind == OP_TAKE || ops[oi].kind == OP_DROP)
+      lazy_count_sign_check(ops[oi].lim, ops[oi].kind == OP_TAKE ? "take" : "drop");
   int tn = -1;
   if (has_count) {
     tn = ++g_tmp; emit_indent(g_pre, g_indent);
@@ -844,6 +870,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
       Buf nb = lazy_count_buf(c, count_node);
       if (ie_cnt) { g_cg.self = ie_out; ie_frame_scope(c, ie_sw, 1, &ie_mv); }
       buf_printf(g_pre, "sp_int _t%d = %s;\n", tn, nb.p ? nb.p : "0"); free(nb.p);
+      lazy_count_sign_check(tn, "take");
     }
     else buf_printf(g_pre, "sp_int _t%d = 1;\n", tn);   /* bare first */
   }
