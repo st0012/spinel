@@ -4562,6 +4562,22 @@ spinel: 1 refusal, nothing written
 == test/reject/own_include_class_method_super.rb [promote] rc=1
 spinel: test/reject/own_include_class_method_super.rb:15: a class method `include` of the program that may call super or a builtin mixin is not supported by AOT compilation: the builtin mixin would add a module as the program runs, and a class's ancestors are fixed at compile time. Mix the module in with the builtin form, or define the method without it (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/param_default_kw_reads_earlier_default_local.rb [default] rc=1
+spinel: test/reject/param_default_kw_reads_earlier_default_local.rb:3: a parameter default that reads a local an earlier default writes
+== test/reject/param_default_kw_reads_earlier_default_local.rb [promote] rc=1
+spinel: test/reject/param_default_kw_reads_earlier_default_local.rb:3: a parameter default that reads a local an earlier default writes
+== test/reject/param_default_reads_earlier_default_local.rb [default] rc=1
+spinel: test/reject/param_default_reads_earlier_default_local.rb:4: a parameter default that reads a local an earlier default writes
+== test/reject/param_default_reads_earlier_default_local.rb [promote] rc=1
+spinel: test/reject/param_default_reads_earlier_default_local.rb:4: a parameter default that reads a local an earlier default writes
+== test/reject/param_default_return.rb [default] rc=1
+spinel: test/reject/param_default_return.rb:4: a `return` in a parameter default (the default runs where the method is called)
+== test/reject/param_default_return.rb [promote] rc=1
+spinel: test/reject/param_default_return.rb:4: a `return` in a parameter default (the default runs where the method is called)
+== test/reject/param_default_return_in_block.rb [default] rc=1
+spinel: test/reject/param_default_return_in_block.rb:3: a `return` in a parameter default (the default runs where the method is called)
+== test/reject/param_default_return_in_block.rb [promote] rc=1
+spinel: test/reject/param_default_return_in_block.rb:3: a `return` in a parameter default (the default runs where the method is called)
 == test/reject/path_header_held_value_toplevel_leaf.rb [default] rc=1
 spinel: test/reject/path_header_held_value_toplevel_leaf.rb:13: `class Holder::Leaf`: the compiler does not resolve the value Holder holds (written at line 12) to a class or module, and the header at line 6 opens a Leaf of the same name in another namespace; write the namespace's own name
 == test/reject/path_header_held_value_toplevel_leaf.rb [promote] rc=1

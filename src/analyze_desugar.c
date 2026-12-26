@@ -48250,6 +48250,82 @@ static int rd_params(const NodeTable *nt, int def, int *out, int cap) {
 }
 
 
+/* A parameter default is spelled where the method is called (emit_arg_or_default_at), not in the method's frame.
+   So a `return` in it, outside a lambda or a def of its own, returns from the caller:
+   `def f(a, b = (return :early; 1))` then `p f(1)` printed nothing. The node of the first one, or -1. */
+static int rd_default_return(const NodeTable *nt, int n, int in_lambda) {
+  if (n < 0) return -1;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return -1;
+  if (k == NK_LambdaNode) in_lambda = 1;
+  if (k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 && nt_ref(nt, n, "block") >= 0 &&
+      sp_streq(nt_str(nt, n, "name"), "lambda")) in_lambda = 1;
+  if (k == NK_ReturnNode && !in_lambda) return n;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) {
+    int r = rd_default_return(nt, ch, in_lambda);
+    if (r >= 0) return r;
+  }
+  return -1;
+}
+/* The names a def's parameters bind, a destructured one's too (`(x, y)`), and not what their defaults write */
+static void rd_param_names(const NodeTable *nt, int n, const char **out, int *pn, int cap) {
+  if (n < 0) return;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_RequiredParameterNode || k == NK_OptionalParameterNode || k == NK_RestParameterNode ||
+      k == NK_RequiredKeywordParameterNode || k == NK_OptionalKeywordParameterNode ||
+      k == NK_KeywordRestParameterNode || k == NK_BlockParameterNode) {
+    const char *nm = nt_str(nt, n, "name");
+    if (nm && *pn < cap) out[(*pn)++] = nm;
+    if (k == NK_OptionalParameterNode || k == NK_OptionalKeywordParameterNode) return;   /* (not its value) */
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) rd_param_names(nt, ch, out, pn, cap);
+}
+static int rd_name_in(const char *nm, const char *const *v, int n) {
+  for (int i = 0; nm && i < n; i++) if (sp_streq(v[i], nm)) return 1;
+  return 0;
+}
+/* The method's own locals a default writes (`a = (y = 10)`), or, with reads set, the first read of one of the names in
+   v (n of them): each default declares its locals for itself where it is spelled (declare_default_locals), so a later
+   default's `b = y` read nil, not the 10 CRuby's frame holds. depth counts the blocks entered. */
+static int rd_default_locals(const NodeTable *nt, int n, int depth, int reads, const char **v, int *pn, int cap) {
+  if (n < 0) return -1;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return -1;
+  if (nt_is_lvar_kind(k) && nt_int(nt, n, "depth", 0) == depth) {
+    const char *nm = nt_str(nt, n, "name");
+    if (reads && k == NK_LocalVariableReadNode && rd_name_in(nm, v, *pn)) return n;
+    if (!reads && nt_is_lvar_write_kind(k) && nm && !rd_name_in(nm, v, *pn) && *pn < cap) v[(*pn)++] = nm;
+  }
+  if (k == NK_BlockNode || k == NK_LambdaNode) depth++;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) {
+    int r = rd_default_locals(nt, ch, depth, reads, v, pn, cap);
+    if (r >= 0) return r;
+  }
+  return -1;
+}
+static void rd_default_check(Compiler *c, int def, const int *ps, int np) {
+  const NodeTable *nt = c->nt;
+  const char *pnames[256], *written[256];
+  int npn = 0, nw = 0;
+  rd_param_names(nt, nt_ref(nt, def, "parameters"), pnames, &npn, 256);
+  for (int i = 0; i < np; i++) {
+    if (nt_kind(nt, ps[i]) != NK_OptionalParameterNode && nt_kind(nt, ps[i]) != NK_OptionalKeywordParameterNode) continue;
+    int v = nt_ref(nt, ps[i], "value");
+    if (v < 0) continue;
+    int r = rd_default_return(nt, v, 0);
+    if (r >= 0) unsupported_feature_collect(c, r, "a `return` in a parameter default (the default runs where the method is called)");
+    if (nw && (r = rd_default_locals(nt, v, 0, 1, written, &nw, 256)) >= 0)
+      unsupported_feature_collect(c, r, "a parameter default that reads a local an earlier default writes");
+    int nw0 = nw;
+    rd_default_locals(nt, v, 0, 0, written, &nw, 256);
+    /* (a parameter's own name is the parameter, which the default writes in the method's frame) */
+    for (int j = nw0; j < nw; ) if (rd_name_in(written[j], pnames, npn)) written[j] = written[--nw]; else j++;
+  }
+}
+
 int desugar_recursive_param_defaults_at(Compiler *c, LowerCtx *lc, int id) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count;
@@ -48259,6 +48335,7 @@ int desugar_recursive_param_defaults_at(Compiler *c, LowerCtx *lc, int id) {
   for (int def = 0; def < n0; def++) {
     if (nt_kind(nt, def) != NK_DefNode || !nt_str(nt, def, "name")) continue;
     int ps[256]; int np = rd_params(nt, def, ps, 256);
+    rd_default_check(c, def, ps, np);
     for (int i = 0; i < np; i++) {
       if (nt_kind(nt, ps[i]) != NK_OptionalParameterNode &&
           nt_kind(nt, ps[i]) != NK_OptionalKeywordParameterNode) continue;
