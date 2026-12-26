@@ -25098,6 +25098,11 @@ static void refuse_bare_top_def_off_main(Compiler *c, int id, int mi) {
   if (cplan_runs_on_main(c, id)) return;
   const Scope *s = comp_scope_of(c, id);
   if (!s) return;
+  /* (a call the compiler made in a class's copy of a top-level def, which
+     the copy's own self answers, is not a call the program wrote) */
+  if (nt_int(nt, id, "node_line", 0) <= 0 && s->class_id >= 0 && s->def_node >= 0 &&
+      nt_kind(nt, s->def_node) == NK_DefNode && def_outside_blocks(nt, s->def_node))
+    return;
   int top_side = s->class_id < 0 && !s->is_cmethod;   /* main's statements or a top-level def */
   if (top_side && !call_in_self_rebinding_block(c, id)) return;
   if (!top_def_reads_self_deep(c, mi)) return;
