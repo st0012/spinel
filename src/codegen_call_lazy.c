@@ -547,10 +547,14 @@ static void lazy_count_sign_check(int t, const char *verb) {
    raises NotImplementedError after the conversion (which raises CRuby's
    TypeError or RangeError for an offset that does not convert). */
 static Buf lazy_offset_buf(Compiler *c, int node) {
-  if (repr_as_ty(c, node) == TY_INT) return expr_buf(c, node);
+  TyKind t = repr_as_ty(c, node);
+  if (t == TY_INT) return expr_buf(c, node);
+  if (t == TY_FLOAT) unsupported(c, node, "a lazy with_index offset that is a Float (CRuby pairs the first element with it as it is)");
   Buf vb = {0}, b = {0};
   emit_boxed(c, node, &vb);
+  /* (a Bignum is an Integer: its conversion gives the value, or CRuby's RangeError) */
   buf_printf(&b, "({ sp_RbVal _wo = %s; _wo.tag == SP_TAG_NIL ? (sp_int)0 : _wo.tag == SP_TAG_INT ? _wo.v.i : "
+                 "_wo.tag == SP_TAG_BIGINT ? sp_poly_arg_int_chk(_wo) : "
                  "((void)sp_poly_arg_int_chk(_wo), sp_raise_cls(\"NotImplementedError\", "
                  "\"a lazy with_index offset that is not an Integer or nil\"), (sp_int)0); })",
              vb.p ? vb.p : "sp_box_nil()");
@@ -858,10 +862,6 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
     ops[oi].cnt = ++g_tmp; emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "sp_int _t%d = 0;\n", ops[oi].cnt);
   }
-  /* (in the chain's order, source first: ops runs from the terminal back) */
-  for (int oi = nops - 1; oi >= 0; oi--)
-    if (ops[oi].kind == OP_TAKE || ops[oi].kind == OP_DROP)
-      lazy_count_sign_check(ops[oi].lim, ops[oi].kind == OP_TAKE ? "take" : "drop");
   int tn = -1;
   if (has_count) {
     tn = ++g_tmp; emit_indent(g_pre, g_indent);
@@ -870,7 +870,6 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
       Buf nb = lazy_count_buf(c, count_node);
       if (ie_cnt) { g_cg.self = ie_out; ie_frame_scope(c, ie_sw, 1, &ie_mv); }
       buf_printf(g_pre, "sp_int _t%d = %s;\n", tn, nb.p ? nb.p : "0"); free(nb.p);
-      lazy_count_sign_check(tn, "take");
     }
     else buf_printf(g_pre, "sp_int _t%d = 1;\n", tn);   /* bare first */
   }
@@ -894,6 +893,11 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
     emit_root_ptrf(g_pre, "sp_PolyArray", tsrc, "\n", "sp_enum_items_from(%s)", sb.p ? sb.p : "0"); free(sb.p);
   }
 
+  /* (the checks run once the source is read, in the chain's order: ops runs from the terminal back) */
+  for (int oi = nops - 1; oi >= 0; oi--)
+    if (ops[oi].kind == OP_TAKE || ops[oi].kind == OP_DROP)
+      lazy_count_sign_check(ops[oi].lim, ops[oi].kind == OP_TAKE ? "take" : "drop");
+  if (count_node >= 0) lazy_count_sign_check(tn, "take");
   int tloop = ++g_tmp, tv = ++g_tmp;
   Buf lo_b; memset(&lo_b, 0, sizeof lo_b);
   /* the bounds are C ints: a poly endpoint (a lazy block param) unboxes (#3583) */
