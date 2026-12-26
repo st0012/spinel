@@ -24997,28 +24997,6 @@ static int src_reads_own_self(const NodeTable *nt, int n) {
     if (src_reads_own_self(nt, ch)) return 1;
   return 0;
 }
-/* Does the top-level def of scope mi read its self, in its own body or through
-   a bare call to another top-level def (outside a nested def or class body)?
-   seen marks the scopes the walk has entered. */
-static int top_def_reads_self_deep(Compiler *c, int mi, unsigned char *seen);
-static int top_body_calls_reading(Compiler *c, int n, unsigned char *seen) {
-  const NodeTable *nt = c->nt;
-  if (n < 0) return 0;
-  NodeKind k = nt_kind(nt, n);
-  if (k == NK_DefNode || nt_is_class_mod_def_kind(k) || k == NK_SingletonClassNode) return 0;
-  if (k == NK_CallNode) {
-    int rv = nt_ref(nt, n, "receiver");
-    const char *nm = nt_str(nt, n, "name");
-    if (nm && (rv < 0 || nt_kind(nt, rv) == NK_SelfNode)) {
-      int tm = call_target(c, n, -1, nm, CT_TOP, NULL);
-      if (tm >= 0 && top_def_reads_self_deep(c, tm, seen)) return 1;
-    }
-  }
-  int ch;
-  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch);)
-    if (top_body_calls_reading(c, ch, seen)) return 1;
-  return 0;
-}
 /* Is def node d written outside any block, lambda, class or module body: a
    top-level def (or one in another def's body), not the def of a block that
    class_eval, Class.new or a hook runs as a class's body? */
@@ -25030,14 +25008,62 @@ static int def_outside_blocks(const NodeTable *nt, int d) {
   }
   return 1;
 }
-static int top_def_reads_self_deep(Compiler *c, int mi, unsigned char *seen) {
-  if (mi < 0 || mi >= c->nscopes || seen[mi]) return 0;
+static int is_src_top_def_scope(const Compiler *c, int mi) {
+  if (mi < 0 || mi >= c->nscopes) return 0;
   const Scope *s = &c->scopes[mi];
-  if (s->class_id >= 0 || s->is_cmethod || s->def_node < 0 || nt_kind(c->nt, s->def_node) != NK_DefNode ||
-      !def_outside_blocks(c->nt, s->def_node)) return 0;
-  seen[mi] = 1;
-  int body = nt_ref(c->nt, s->def_node, "body");
-  return src_reads_own_self(c->nt, body) || top_body_calls_reading(c, body, seen);
+  return s->class_id < 0 && !s->is_cmethod && s->def_node >= 0 && nt_kind(c->nt, s->def_node) == NK_DefNode &&
+         def_outside_blocks(c->nt, s->def_node);
+}
+/* The scopes that top-level def scope `from`'s body calls bare (no receiver,
+   or self), as top-level defs, outside a nested def or class body: appended
+   to the edge list as (callee, caller) pairs. */
+static void top_body_bare_callees(Compiler *c, int n, int from, int **ed, int *ne, int *cap) {
+  const NodeTable *nt = c->nt;
+  if (n < 0) return;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode || nt_is_class_mod_def_kind(k) || k == NK_SingletonClassNode) return;
+  if (k == NK_CallNode) {
+    int rv = nt_ref(nt, n, "receiver");
+    const char *nm = nt_str(nt, n, "name");
+    int tm = nm && (rv < 0 || nt_kind(nt, rv) == NK_SelfNode) ? call_target(c, n, -1, nm, CT_TOP, NULL) : -1;
+    if (tm != from && is_src_top_def_scope(c, tm)) {
+      if (*ne == *cap) { *cap = *cap ? 2 * *cap : 16; *ed = sp_xrealloc(*ed, sizeof(int) * 2 * (size_t)*cap); }
+      (*ed)[2 * *ne] = tm; (*ed)[2 * *ne + 1] = from; (*ne)++;
+    }
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch);)
+    top_body_bare_callees(c, ch, from, ed, ne, cap);
+}
+/* Does the top-level def of scope mi read its self, in its own text or
+   through a bare call of another top-level def that does? Worked out once
+   for every top-level def of the program (a mark on each def whose body
+   reads self, then carried to its bare callers), and kept while the scopes
+   and the tree stay the same. */
+static int top_def_reads_self_deep(Compiler *c, int mi) {
+  static const Compiler *memo_c;
+  static int memo_ns = -1, memo_nn = -1;
+  static unsigned char *mark;
+  if (memo_c != c || memo_ns != c->nscopes || memo_nn != c->nt->count) {
+    free(mark);
+    mark = sp_xcalloc((size_t)c->nscopes + 1, 1);
+    memo_c = c, memo_ns = c->nscopes, memo_nn = c->nt->count;
+    int *ed = NULL, ne = 0, cap = 0;
+    for (int t = 0; t < c->nscopes; t++) {
+      if (!is_src_top_def_scope(c, t)) continue;
+      int body = nt_ref(c->nt, c->scopes[t].def_node, "body");
+      mark[t] = (unsigned char)src_reads_own_self(c->nt, body);
+      top_body_bare_callees(c, body, t, &ed, &ne, &cap);
+    }
+    /* (a caller of a def that reads self reads it: carried until nothing changes, at most once per def) */
+    for (int changed = 1; changed;) {
+      changed = 0;
+      for (int e = 0; e < ne; e++)
+        if (mark[ed[2 * e]] && !mark[ed[2 * e + 1]]) { mark[ed[2 * e + 1]] = 1; changed = 1; }
+    }
+    free(ed);
+  }
+  return mi >= 0 && mi < c->nscopes && is_src_top_def_scope(c, mi) && mark[mi];
 }
 /* Is call id, receiverless or on self, inside a class or module body, or a
    block that an eval or exec call, define_method or define_singleton_method
@@ -25074,10 +25100,7 @@ static void refuse_bare_top_def_off_main(Compiler *c, int id, int mi) {
   if (!s) return;
   int top_side = s->class_id < 0 && !s->is_cmethod;   /* main's statements or a top-level def */
   if (top_side && !call_in_self_rebinding_block(c, id)) return;
-  unsigned char *seen = sp_xcalloc((size_t)c->nscopes + 1, 1);
-  int reads = top_def_reads_self_deep(c, mi, seen);
-  free(seen);
-  if (!reads) return;
+  if (!top_def_reads_self_deep(c, mi)) return;
   char msg[320];
   snprintf(msg, sizeof msg, "the top-level def '%s', which reads self, called with no receiver where self may be "
            "another object than main (a class or module body or method, an eval or exec block): its body runs with "
