@@ -3,6 +3,17 @@ class Proc
   attr_reader :unrelated
   alias_method :run_it, :call
   private :curry
+  attr_writer :call
+  public :call, :[]
+  include Comparable
+  def method_missing(*) = 1
+end
+P = Proc
+module Lib
+  class Proc
+    def call = 1
+    def [](*) = 1
+  end
 end
 class A
   -> { private }.call

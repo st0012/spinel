@@ -1,6 +1,6 @@
-# A constant that holds Proc reopens it: its own [] runs, not the literal
-P = Proc
-class P; def [](*) = :own; end
+# A constant set to a value that reads Proc reopens it: its own [] runs, not the literal
+X = Proc.itself
+class X; def [](*) = :own; end
 class A
   lambda { private }[]
   def a = 1

@@ -10162,36 +10162,50 @@ static const char *const cvb_method_givers[] = {
 static const char *const cvb_named_givers[] = {
   "alias_method", "define_method", "attr", "attr_reader", "attr_writer", "attr_accessor", "undef_method",
   "remove_method", "private", "public", "protected", NULL };
-/* May the method-giving call n give or change Proc's method nm? A call whose arguments are all literal names
-   (`attr_reader :tag`, `private :call`) does so only when one of them is nm; a bare visibility word changes only the
-   defs after it, which cvb_gives_name reads; any other call may. */
+/* Is the literal name node a (a Symbol or a String) nm? -1 where a is no literal name. */
+static int cvb_lit_name_is(const NodeTable *nt, int a, const char *nm) {
+  NodeKind ak = a >= 0 ? nt_kind(nt, a) : NK_NilNode;
+  if (ak != NK_SymbolNode && ak != NK_StringNode) return -1;
+  const char *v = nt_str(nt, a, ak == NK_SymbolNode ? "value" : "unescaped");
+  return !v ? -1 : sp_streq(v, nm);
+}
+/* May the method-giving call n change what Proc's own method nm runs? An include or an extend cannot: Proc defines
+   call, [] and yield itself, ahead of its modules, and an extend gives the class object methods. A call whose
+   arguments are literal names (`attr_reader :tag`, `private :call`) changes nm only where one of them names it:
+   attr_writer gives nm= and public leaves it as it runs, so neither does. A bare visibility word changes only the
+   defs after it, which cvb_gives_name reads. Any other call may. */
 static int cvb_giver_names(const NodeTable *nt, int n, const char *nm) {
   const char *cn = nt_str(nt, n, "name");
   if (!str_in(cn, cvb_method_givers)) return 0;
-  if (!str_in(cn, cvb_named_givers) || nt_ref(nt, n, "block") >= 0) return 1;
+  if (sp_streq(cn, "include") || sp_streq(cn, "extend")) return 0;
+  if (!str_in(cn, cvb_named_givers)) return 1;
   int an = 0;
   const int *av = nt_call_args(nt, n, &an);
-  if (an == 0) return !visibility_of_name(cn);
-  for (int a = 0; a < an; a++) {
-    NodeKind ak = nt_kind(nt, av[a]);
-    if (ak != NK_SymbolNode && ak != NK_StringNode) return 1;
-    const char *v = nt_str(nt, av[a], ak == NK_SymbolNode ? "value" : "unescaped");
-    if (!v || sp_streq(v, nm)) return 1;
-    /* (alias_method's and define_method's later arguments name the original or hold the body) */
-    if (sp_streq(cn, "alias_method") || sp_streq(cn, "define_method")) break;
+  if (an == 0) return !visibility_of_name(cn) && nt_ref(nt, n, "block") >= 0;
+  if (sp_streq(cn, "attr_writer") || sp_streq(cn, "public")) {
+    for (int a = 0; a < an; a++) if (cvb_lit_name_is(nt, av[a], nm) < 0) return 1;
+    return 0;
   }
+  /* (alias_method's and define_method's later arguments name the original or hold the body) */
+  int last = sp_streq(cn, "alias_method") || sp_streq(cn, "define_method") ? 1 : an;
+  for (int a = 0; a < last; a++) if (cvb_lit_name_is(nt, av[a], nm) != 0) return 1;
   return 0;
 }
-/* Does a node in n's subtree give a method the name nm, or may it change Proc's methods (an include, an undef, a
-   visibility word on nm, a method_missing)? A call on self in the body is one of the body's own. */
+/* Does a node in n's subtree give Proc a method the name nm, or change what its nm runs (an undef of nm, a prepend,
+   a visibility word on nm)? A call on self in the body is one of the body's own. A method_missing does not: Proc
+   has its own nm. */
 static int cvb_gives_name(const NodeTable *nt, int n, const char *nm) {
   if (n < 0) return 0;
   NodeKind k = nt_kind(nt, n);
   if (k == NK_DefNode && nt_ref(nt, n, "receiver") < 0) {
     const char *dn = nt_str(nt, n, "name");
-    if (dn && (sp_streq(dn, nm) || sp_streq(dn, "method_missing"))) return 1;
+    if (dn && sp_streq(dn, nm)) return 1;
   }
-  if (k == NK_UndefNode) return 1;
+  if (k == NK_UndefNode) {
+    int un = 0;
+    const int *uv = nt_arr(nt, n, "names", &un);
+    for (int u = 0; u < un; u++) if (cvb_lit_name_is(nt, uv[u], nm) != 0) return 1;
+  }
   if (k == NK_AliasMethodNode) {
     int nn = nt_ref(nt, n, "new_name");
     const char *v = nn >= 0 ? nt_str(nt, nn, "value") : NULL;
@@ -10204,34 +10218,91 @@ static int cvb_gives_name(const NodeTable *nt, int n, const char *nm) {
     if (cvb_gives_name(nt, ch, nm)) return 1;
   return 0;
 }
-/* Is n a constant reference that may name Proc: `Proc`, or any path whose last name is Proc (`::Proc`,
-   `Object::Proc`)? */
+/* The names of the constants the program sets to a value that reads Proc (`P = Proc`, `X = Proc.itself`), worked
+   out once in a pass; g_cvb_nalias -1 when not yet, and g_cvb_alias_full where there are more than the table holds */
+static const char *g_cvb_alias[16];
+static int g_cvb_nalias = -1, g_cvb_alias_full;
+static int cvb_reads_proc(const NodeTable *nt, int n) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if ((k == NK_ConstantReadNode || k == NK_ConstantPathNode) && sp_streq(nt_str(nt, n, "name"), "Proc")) return 1;
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (cvb_reads_proc(nt, ch)) return 1;
+  return 0;
+}
+static void cvb_find_aliases(const NodeTable *nt) {
+  if (g_cvb_nalias >= 0) return;
+  g_cvb_nalias = 0;
+  g_cvb_alias_full = 0;
+  int wk[] = { NK_ConstantWriteNode, NK_ConstantPathWriteNode, NK_ConstantOrWriteNode, NK_ConstantPathOrWriteNode };
+  for (int w = 0; w < 4; w++) {
+    int n = 0;
+    const int *v = nt_nodes_of_kind(nt, (NodeKind)wk[w], &n);
+    for (int i = 0; i < n; i++) {
+      if (!cvb_reads_proc(nt, nt_ref(nt, v[i], "value"))) continue;
+      int tg = nt_ref(nt, v[i], "target");
+      const char *nm = tg >= 0 ? nt_str(nt, tg, "name") : nt_str(nt, v[i], "name");
+      if (!nm || g_cvb_nalias >= 16) { g_cvb_alias_full = 1; continue; }
+      g_cvb_alias[g_cvb_nalias++] = nm;
+    }
+  }
+}
+/* Is n a constant reference that may name Proc: `Proc`, any path whose last name is Proc (`::Proc`,
+   `Object::Proc`), or a constant set to a value that reads Proc? */
 static int cvb_names_proc(const NodeTable *nt, int n) {
   NodeKind k = n >= 0 ? nt_kind(nt, n) : NK_NilNode;
-  return (k == NK_ConstantReadNode || k == NK_ConstantPathNode) && sp_streq(nt_str(nt, n, "name"), "Proc");
+  if (k != NK_ConstantReadNode && k != NK_ConstantPathNode) return 0;
+  const char *cn = nt_str(nt, n, "name");
+  if (sp_streq(cn, "Proc")) return 1;
+  cvb_find_aliases(nt);
+  for (int a = 0; a < g_cvb_nalias; a++) if (sp_streq(cn, g_cvb_alias[a])) return 1;
+  return 0;
+}
+static int cvb_subtree_has(const NodeTable *nt, int n, int target) {
+  if (n < 0) return 0;
+  if (n == target) return 1;
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (cvb_subtree_has(nt, ch, target)) return 1;
+  return 0;
+}
+/* Does the class definition d with a bare name (`class Proc`) sit in another class or module body than Object's,
+   where it defines that one's own constant (`module Lib; class Proc`)? */
+static int cvb_class_nested(const NodeTable *nt, int d) {
+  int cp = nt_ref(nt, d, "constant_path");
+  if (cp < 0 || nt_kind(nt, cp) != NK_ConstantReadNode) return 0;
+  NodeKind ks[] = { NK_ClassNode, NK_ModuleNode };
+  for (int q = 0; q < 2; q++) {
+    int n = 0;
+    const int *v = nt_nodes_of_kind(nt, ks[q], &n);
+    for (int i = 0; i < n; i++) {
+      if (v[i] == d) continue;
+      int op = nt_ref(nt, v[i], "constant_path");
+      if (op >= 0 && nt_kind(nt, op) == NK_ConstantReadNode && sp_streq(nt_str(nt, op, "name"), "Object")) continue;
+      if (cvb_subtree_has(nt, nt_ref(nt, v[i], "body"), d)) return 1;
+    }
+  }
+  return 0;
 }
 /* The answers of cvb_proc_may_define for call, [] and yield, worked out once in a pass: bit 2i set when known, bit
    2i+1 the answer */
 static unsigned g_cvb_proc_known;
 /* May the program give Proc its own method nm, which a call of a literal (`lambda { private }[]`) then runs instead
-   of the literal? A `class Proc` body that defines or aliases nm, or may change Proc's methods some other way, and
-   any such call on a constant that names Proc (`Proc.class_eval`, `Proc.prepend(M)`, `Proc.define_method`). */
+   of the literal? A `class Proc` body that defines or aliases nm, or changes what it runs some other way, and any
+   such call on a constant that names Proc (`Proc.class_eval`, `Proc.prepend(M)`, `Proc.define_method`). */
 static int cvb_proc_may_define(const NodeTable *nt, const char *nm) {
   int slot = sp_streq(nm, "call") ? 0 : sp_streq(nm, "[]") ? 1 : 2;
   if (g_cvb_proc_known & (1u << (2 * slot))) return (g_cvb_proc_known >> (2 * slot + 1)) & 1;
-  int ans = 0, n = 0;
+  cvb_find_aliases(nt);
+  int ans = g_cvb_alias_full, n = 0;
   const int *v = nt_nodes_of_kind(nt, NK_ClassNode, &n);
   for (int i = 0; i < n && !ans; i++)
-    ans = cvb_names_proc(nt, nt_ref(nt, v[i], "constant_path")) && cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm);
+    ans = cvb_names_proc(nt, nt_ref(nt, v[i], "constant_path")) && cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm) &&
+          !cvb_class_nested(nt, v[i]);
   v = nt_nodes_of_kind(nt, NK_CallNode, &n);
   for (int i = 0; i < n && !ans; i++)
     ans = cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "receiver"))) && cvb_giver_names(nt, v[i], nm);
-  /* (a constant that holds Proc, `P = Proc`, may reopen it under the other name: `class P; def [](*) = 1; end`) */
-  int wk[] = { NK_ConstantWriteNode, NK_ConstantPathWriteNode, NK_ConstantOrWriteNode, NK_ConstantPathOrWriteNode };
-  for (int w = 0; w < 4 && !ans; w++) {
-    v = nt_nodes_of_kind(nt, (NodeKind)wk[w], &n);
-    for (int i = 0; i < n && !ans; i++) ans = cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "value")));
-  }
   g_cvb_proc_known |= (1u << (2 * slot)) | ((unsigned)ans << (2 * slot + 1));
   return ans;
 }
@@ -10482,6 +10553,7 @@ static int cvb_stored_word(Compiler *c, int body, const int *bb, int i, int n) {
 int desugar_called_visibility_block(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   g_cvb_proc_known = 0;
+  g_cvb_nalias = -1;
   int changed = 0, grown = 0;
   int n0 = nt->count;
   for (int d = 0; d < n0; d++) {
