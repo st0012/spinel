@@ -10158,8 +10158,32 @@ static const char *const cvb_method_givers[] = {
   "include", "prepend", "extend", "alias_method", "define_method", "send", "__send__", "public_send",
   "class_eval", "class_exec", "module_eval", "module_exec", "instance_eval", "instance_exec", "attr", "attr_reader",
   "attr_writer", "attr_accessor", "undef_method", "remove_method", "private", "public", "protected", NULL };
+/* The givers whose arguments name the methods they give or change, when each argument is a literal name */
+static const char *const cvb_named_givers[] = {
+  "alias_method", "define_method", "attr", "attr_reader", "attr_writer", "attr_accessor", "undef_method",
+  "remove_method", "private", "public", "protected", NULL };
+/* May the method-giving call n give or change Proc's method nm? A call whose arguments are all literal names
+   (`attr_reader :tag`, `private :call`) does so only when one of them is nm; a bare visibility word changes only the
+   defs after it, which cvb_gives_name reads; any other call may. */
+static int cvb_giver_names(const NodeTable *nt, int n, const char *nm) {
+  const char *cn = nt_str(nt, n, "name");
+  if (!str_in(cn, cvb_method_givers)) return 0;
+  if (!str_in(cn, cvb_named_givers) || nt_ref(nt, n, "block") >= 0) return 1;
+  int an = 0;
+  const int *av = nt_call_args(nt, n, &an);
+  if (an == 0) return !visibility_of_name(cn);
+  for (int a = 0; a < an; a++) {
+    NodeKind ak = nt_kind(nt, av[a]);
+    if (ak != NK_SymbolNode && ak != NK_StringNode) return 1;
+    const char *v = nt_str(nt, av[a], ak == NK_SymbolNode ? "value" : "unescaped");
+    if (!v || sp_streq(v, nm)) return 1;
+    /* (alias_method's and define_method's later arguments name the original or hold the body) */
+    if (sp_streq(cn, "alias_method") || sp_streq(cn, "define_method")) break;
+  }
+  return 0;
+}
 /* Does a node in n's subtree give a method the name nm, or may it change Proc's methods (an include, an undef, a
-   visibility word, a method_missing)? */
+   visibility word on nm, a method_missing)? A call on self in the body is one of the body's own. */
 static int cvb_gives_name(const NodeTable *nt, int n, const char *nm) {
   if (n < 0) return 0;
   NodeKind k = nt_kind(nt, n);
@@ -10173,7 +10197,8 @@ static int cvb_gives_name(const NodeTable *nt, int n, const char *nm) {
     const char *v = nn >= 0 ? nt_str(nt, nn, "value") : NULL;
     if (!v || sp_streq(v, nm)) return 1;
   }
-  if (k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 && str_in(nt_str(nt, n, "name"), cvb_method_givers)) return 1;
+  int r = k == NK_CallNode ? nt_paren_single(nt, nt_ref(nt, n, "receiver")) : -1;
+  if (k == NK_CallNode && (r < 0 || nt_kind(nt, r) == NK_SelfNode) && cvb_giver_names(nt, n, nm)) return 1;
   int ch;
   for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
     if (cvb_gives_name(nt, ch, nm)) return 1;
@@ -10200,8 +10225,13 @@ static int cvb_proc_may_define(const NodeTable *nt, const char *nm) {
     ans = cvb_names_proc(nt, nt_ref(nt, v[i], "constant_path")) && cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm);
   v = nt_nodes_of_kind(nt, NK_CallNode, &n);
   for (int i = 0; i < n && !ans; i++)
-    ans = cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "receiver"))) &&
-          str_in(nt_str(nt, v[i], "name"), cvb_method_givers);
+    ans = cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "receiver"))) && cvb_giver_names(nt, v[i], nm);
+  /* (a constant that holds Proc, `P = Proc`, may reopen it under the other name: `class P; def [](*) = 1; end`) */
+  int wk[] = { NK_ConstantWriteNode, NK_ConstantPathWriteNode, NK_ConstantOrWriteNode, NK_ConstantPathOrWriteNode };
+  for (int w = 0; w < 4 && !ans; w++) {
+    v = nt_nodes_of_kind(nt, (NodeKind)wk[w], &n);
+    for (int i = 0; i < n && !ans; i++) ans = cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "value")));
+  }
   g_cvb_proc_known |= (1u << (2 * slot)) | ((unsigned)ans << (2 * slot + 1));
   return ans;
 }
@@ -10462,6 +10492,9 @@ int desugar_called_visibility_block(Compiler *c) {
     for (int i = 0; i < bn; i++) {
       int st = bb[i], lam;
       int blk = cvb_called_block(nt, st, &lam);
+      /* (the body's last statement gives the class's value, which tap changes: `p(class A; -> { private; 5 }[]; end)`;
+         its word has no def after it to set, so `[]` and `.yield` there stay as written) */
+      if (blk >= 0 && i == bn - 1 && !sp_streq(nt_str(nt, st, "name"), "call")) continue;
       if (blk >= 0) { cvb_as_tap(nt, st, lam, blk); changed = 1; continue; }
       NodeKind stk = nt_kind(nt, st);
       if (i < bn - 1 && (stk == NK_IfNode || stk == NK_UnlessNode) && cvb_branch_taps(nt, st, 0)) { changed = 1; continue; }
