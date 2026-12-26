@@ -3813,6 +3813,8 @@ int str_each_enum_keeps(Compiler *c, int id);   /* a String iterator's Enumerato
 int str_enum_h_made(Compiler *c);                   /* ...does the program make one anywhere */
 int emit_unresolved_call(Compiler *c, int id, Buf *b);
 void refuse_top_def_on_other_self(Compiler *c, int id, const char *name);
+/* Refuse a bare call id of the top-level def of scope mi (its plan's target) where the def reads self and self may not be main. */
+void refuse_bare_top_def_call(Compiler *c, int id, int mi);
 /* The raise of a receiverless call on an object self that an undef stops:
    CRuby's NameError for a bare name, NoMethodError otherwise, naming self
    as it runs, after the arguments. */

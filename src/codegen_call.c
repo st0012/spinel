@@ -24976,6 +24976,116 @@ void refuse_top_def_on_other_self(Compiler *c, int id, const char *name) {
   unsupported_feature(c, id, msg);
 }
 
+/* Does subtree n read self where the program's own text does: self, an
+   instance variable or a super that the source holds (a line of its own), outside
+   a nested def or class body? A node a pass made (the NameError of a def
+   called before it ran names self) is no read of the program's. */
+static int src_reads_own_self(const NodeTable *nt, int n) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  switch (k) {
+  case NK_SelfNode: case NK_SuperNode: case NK_ForwardingSuperNode:
+  case NK_InstanceVariableReadNode: case NK_InstanceVariableWriteNode: case NK_InstanceVariableOperatorWriteNode:
+  case NK_InstanceVariableOrWriteNode: case NK_InstanceVariableAndWriteNode: case NK_InstanceVariableTargetNode:
+    if (nt_int(nt, n, "node_line", 0) > 0) return 1;
+    break;
+  default: break;
+  }
+  if (k == NK_DefNode || nt_is_class_mod_def_kind(k) || k == NK_SingletonClassNode) return 0;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch);)
+    if (src_reads_own_self(nt, ch)) return 1;
+  return 0;
+}
+/* Does the top-level def of scope mi read its self, in its own body or through
+   a bare call to another top-level def (outside a nested def or class body)?
+   seen marks the scopes the walk has entered. */
+static int top_def_reads_self_deep(Compiler *c, int mi, unsigned char *seen);
+static int top_body_calls_reading(Compiler *c, int n, unsigned char *seen) {
+  const NodeTable *nt = c->nt;
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode || nt_is_class_mod_def_kind(k) || k == NK_SingletonClassNode) return 0;
+  if (k == NK_CallNode) {
+    int rv = nt_ref(nt, n, "receiver");
+    const char *nm = nt_str(nt, n, "name");
+    if (nm && (rv < 0 || nt_kind(nt, rv) == NK_SelfNode)) {
+      int tm = call_target(c, n, -1, nm, CT_TOP, NULL);
+      if (tm >= 0 && top_def_reads_self_deep(c, tm, seen)) return 1;
+    }
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch);)
+    if (top_body_calls_reading(c, ch, seen)) return 1;
+  return 0;
+}
+/* Is def node d written outside any block, lambda, class or module body: a
+   top-level def (or one in another def's body), not the def of a block that
+   class_eval, Class.new or a hook runs as a class's body? */
+static int def_outside_blocks(const NodeTable *nt, int d) {
+  const int *par = nt_parents((NodeTable *)nt);
+  for (int p = par[d]; p >= 0; p = par[p]) {
+    NodeKind k = nt_kind(nt, p);
+    if (k == NK_BlockNode || k == NK_LambdaNode || nt_is_module_body_kind(k)) return 0;
+  }
+  return 1;
+}
+static int top_def_reads_self_deep(Compiler *c, int mi, unsigned char *seen) {
+  if (mi < 0 || mi >= c->nscopes || seen[mi]) return 0;
+  const Scope *s = &c->scopes[mi];
+  if (s->class_id >= 0 || s->is_cmethod || s->def_node < 0 || nt_kind(c->nt, s->def_node) != NK_DefNode ||
+      !def_outside_blocks(c->nt, s->def_node)) return 0;
+  seen[mi] = 1;
+  int body = nt_ref(c->nt, s->def_node, "body");
+  return src_reads_own_self(c->nt, body) || top_body_calls_reading(c, body, seen);
+}
+/* Is call id, receiverless or on self, inside a class or module body, or a
+   block that an eval or exec call, define_method or define_singleton_method
+   runs with another self, below the def that holds the call? */
+static int call_in_self_rebinding_block(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int n = 0;
+  const int *par = elab_node_parents(c, &n);
+  for (int p = id >= 0 && id < n ? par[id] : -1, k = 0; p >= 0 && p < n && k < n; p = par[p], k++) {
+    NodeKind pk = nt_kind(nt, p);
+    if (nt_is_module_body_kind(pk)) return 1;   /* a class or module body: self is that class */
+    if (nt_is_scope_owner_kind(pk)) break;
+    int call = pk == NK_BlockNode ? par[p] : -1;
+    if (call < 0 || call >= n || nt_kind(nt, call) != NK_CallNode || nt_ref(nt, call, "block") != p) continue;
+    const char *nm = call_sent_name(nt, call, NULL);
+    if (!nm || is_eval_exec_family(nm) || sp_streq(nm, "define_method") || sp_streq(nm, "define_singleton_method")) return 1;
+  }
+  return 0;
+}
+/* A bare call (no receiver, or self) of a top-level def that reads self, where
+   the call may run with another self than main: in a method or body of a class
+   or module, or in a block an eval or exec call or define_method runs (`class A;
+   def go = get_foo; end`, `o.instance_eval { get_foo }`). The def's lowering
+   has only main's self, where CRuby runs it on the caller's self. A call in a
+   top-level def outside such a block runs on that def's own self: its callers
+   are asked in turn. */
+static void refuse_bare_top_def_off_main(Compiler *c, int id, int mi) {
+  const NodeTable *nt = c->nt;
+  int recv = nt_ref(nt, id, "receiver");
+  if (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) return;
+  if (mi < 0 || mi >= c->nscopes || c->scopes[mi].class_id >= 0 || c->scopes[mi].is_cmethod) return;
+  if (cplan_runs_on_main(c, id)) return;
+  const Scope *s = comp_scope_of(c, id);
+  if (!s) return;
+  int top_side = s->class_id < 0 && !s->is_cmethod;   /* main's statements or a top-level def */
+  if (top_side && !call_in_self_rebinding_block(c, id)) return;
+  unsigned char *seen = sp_xcalloc((size_t)c->nscopes + 1, 1);
+  int reads = top_def_reads_self_deep(c, mi, seen);
+  free(seen);
+  if (!reads) return;
+  char msg[320];
+  snprintf(msg, sizeof msg, "the top-level def '%s', which reads self, called with no receiver where self may be "
+           "another object than main (a class or module body or method, an eval or exec block): its body runs with "
+           "main as self", nt_str(nt, id, "name") ? nt_str(nt, id, "name") : "?");
+  unsupported_feature(c, id, msg);
+}
+void refuse_bare_top_def_call(Compiler *c, int id, int mi) { refuse_bare_top_def_off_main(c, id, mi); }
+
 /* A call with no arguments on a value that may be main (`o = self` at the
    top level, then `o.foo`) of a name main's singleton holds there, `def
    self.foo` at the top level: main answers it, every other value raises

@@ -329,6 +329,7 @@ void emit_method_call(Compiler *c, int id, Buf *b) {
      the by-name symbol with raw positional arguments and reports
      cplan-fallback under --plan-check. */
   const CallPlan pl = cplan_user(c, id);
+  refuse_bare_top_def_call(c, id, pl.mi);
   Buf ref_priv = {0}, ref_prot = {0};
   const LocalVar *g = emit_vis_cell_guard_pair(c, id, &pl, &ref_priv, &ref_prot);
   if (g) {
