@@ -10259,32 +10259,6 @@ static int cvb_names_proc(const NodeTable *nt, int n) {
   for (int a = 0; a < g_cvb_nalias; a++) if (sp_streq(cn, g_cvb_alias[a])) return 1;
   return 0;
 }
-static int cvb_subtree_has(const NodeTable *nt, int n, int target) {
-  if (n < 0) return 0;
-  if (n == target) return 1;
-  int ch;
-  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
-    if (cvb_subtree_has(nt, ch, target)) return 1;
-  return 0;
-}
-/* Does the class definition d with a bare name (`class Proc`) sit in another class or module body than Object's,
-   where it defines that one's own constant (`module Lib; class Proc`)? */
-static int cvb_class_nested(const NodeTable *nt, int d) {
-  int cp = nt_ref(nt, d, "constant_path");
-  if (cp < 0 || nt_kind(nt, cp) != NK_ConstantReadNode) return 0;
-  NodeKind ks[] = { NK_ClassNode, NK_ModuleNode };
-  for (int q = 0; q < 2; q++) {
-    int n = 0;
-    const int *v = nt_nodes_of_kind(nt, ks[q], &n);
-    for (int i = 0; i < n; i++) {
-      if (v[i] == d) continue;
-      int op = nt_ref(nt, v[i], "constant_path");
-      if (op >= 0 && nt_kind(nt, op) == NK_ConstantReadNode && sp_streq(nt_str(nt, op, "name"), "Object")) continue;
-      if (cvb_subtree_has(nt, nt_ref(nt, v[i], "body"), d)) return 1;
-    }
-  }
-  return 0;
-}
 /* The answers of cvb_proc_may_define for call, [] and yield, worked out once in a pass: bit 2i set when known, bit
    2i+1 the answer */
 static unsigned g_cvb_proc_known;
@@ -10298,8 +10272,7 @@ static int cvb_proc_may_define(const NodeTable *nt, const char *nm) {
   int ans = g_cvb_alias_full, n = 0;
   const int *v = nt_nodes_of_kind(nt, NK_ClassNode, &n);
   for (int i = 0; i < n && !ans; i++)
-    ans = cvb_names_proc(nt, nt_ref(nt, v[i], "constant_path")) && cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm) &&
-          !cvb_class_nested(nt, v[i]);
+    ans = cvb_names_proc(nt, nt_ref(nt, v[i], "constant_path")) && cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm);
   v = nt_nodes_of_kind(nt, NK_CallNode, &n);
   for (int i = 0; i < n && !ans; i++)
     ans = cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "receiver"))) && cvb_giver_names(nt, v[i], nm);
@@ -10325,7 +10298,8 @@ static int cvb_called_block(const NodeTable *nt, int st, int *lam) {
   if (blk < 0 || nt_ref(nt, blk, "parameters") >= 0) return -1;
   int word = 0;
   if (!cvb_scan(nt, nt_ref(nt, blk, "body"), &word) || !word) return -1;
-  if (cvb_proc_may_define(nt, cn)) return -1;
+  /* (`.call` keeps its old rule; `[]` and `.yield` stay as written where the program may give Proc its own) */
+  if (!sp_streq(cn, "call") && cvb_proc_may_define(nt, cn)) return -1;
   return blk;
 }
 /* Rewrite the called literal st (cvb_called_block answered blk) as `tap { ... }` in place. */
@@ -10547,7 +10521,6 @@ static int cvb_stored_word(Compiler *c, int body, const int *bb, int i, int n) {
   int v = body_static_value(c, body, bb, i, r, 0);
   if (v == nt_paren_single(nt, r) || !is_proc_create(c, v)) return w;
   f = cvb_literal_word(nt, v);
-  if (f >= 0 && cvb_proc_may_define(nt, cn)) return -2;
   return f >= 0 ? f : w;
 }
 int desugar_called_visibility_block(Compiler *c) {

@@ -9,12 +9,6 @@ class Proc
   def method_missing(*) = 1
 end
 P = Proc
-module Lib
-  class Proc
-    def call = 1
-    def [](*) = 1
-  end
-end
 class A
   -> { private }.call
   def a = 1
