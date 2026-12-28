@@ -34284,6 +34284,9 @@ int elab_rec_open(Compiler *c, int node, int cp, const char *cname, const char *
      reopens, or none for a new one; where the record does not know (an
      alias, a write that may not have run), the class of its name */
   const LrHeader *h = c->lrec && c->lrec->walk ? lr_header(c->lrec, node, 0) : NULL;
+  /* (`P = ::Proc; class P` in a module, which the walk wrote as `class ::Proc` (walk_scope_class_or_mod): the
+     top-level builtin, which the record, knowing no class the alias holds, took for a new one of the module's) */
+  if (cp >= 0 && nt_int(c->nt, cp, "alias_builtin_header", 0)) { h = NULL; encl = -1; }
   /* (nested: the entity's owner, as the record holds it, is a class or
      module other than Object) */
   int nested_hdr = h && ((h->owner >= 0 && h->owner < c->nclasses && h->owner != comp_core_class(c, CORE_OBJECT)) ||

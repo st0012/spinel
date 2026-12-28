@@ -3929,6 +3929,32 @@ static int walk_scope_singleton_class(Compiler *c, int id, WalkCtx *wp) {
   return 1;
 }
 
+/* The builtin class a constant's value v holds where resolve_alias_value does not name it, or NULL: a constant
+   that holds one through a chain (`P = Proc; Q = P`), `.class` of a literal (`[].class`, `-> {}.class`), and
+   `.itself` of one of those (`Proc.itself`). */
+static const char *header_alias_class(Compiler *c, int v, int depth) {
+  const NodeTable *nt = c->nt;
+  NodeKind vk = v >= 0 ? nt_kind(nt, v) : NK_NONE;
+  if (depth > 8) return NULL;
+  if (nt_is_const_ref_kind(vk)) {
+    const char *k = const_key_at(c, v), *real = k ? resolve_class_alias_chain(c, k) : NULL;
+    return real && is_builtin_class_name(real) ? real : NULL;
+  }
+  if (vk != NK_CallNode || nt_ref(nt, v, "arguments") >= 0 || nt_ref(nt, v, "block") >= 0) return NULL;
+  const char *nm = nt_str(nt, v, "name");
+  int r = nt_paren_single(nt, nt_ref(nt, v, "receiver"));
+  if (!nm || r < 0) return NULL;
+  if (sp_streq(nm, "itself")) {
+    const char *real = resolve_alias_value(c, r);
+    return real && is_builtin_class_name(real) ? real : header_alias_class(c, r, depth + 1);
+  }
+  if (!sp_streq(nm, "class") || an_user_defines_method(c, "class")) return NULL;
+  NodeKind rk = nt_kind(nt, r);
+  if (rk == NK_LambdaNode || is_proc_create(c, r)) return "Proc";
+  if (rk == NK_ArrayNode) return "Array";
+  if (rk == NK_HashNode) return "Hash";
+  return NULL;
+}
 static int walk_scope_class_or_mod(Compiler *c, int id, NodeKind ty_k, WalkCtx *wp, int *child_class_out) {
   int class_id = wp->cls;
   int cp = nt_ref(c->nt, id, "constant_path");
@@ -3993,6 +4019,7 @@ static int walk_scope_class_or_mod(Compiler *c, int id, NodeKind ty_k, WalkCtx *
     g_alias_header = 1;
     const char *real = resolve_alias_value(c, nt_ref(c->nt, alias, "value"));
     g_alias_header = 0;
+    if (!real) real = header_alias_class(c, nt_ref(c->nt, alias, "value"), 0);
     if (real && ty_k == NK_ClassNode && cls_toplevel && is_builtin_module_const_name(real)) {
       /* (CRuby's TypeError where the header stands, with the line of the alias's write) */
       const char *fp = nt_file_path(c->nt, (int)nt_int(c->nt, alias, "node_file", 0));
@@ -4006,6 +4033,12 @@ static int walk_scope_class_or_mod(Compiler *c, int id, NodeKind ty_k, WalkCtx *
     if (real) {
       char buf[256]; snprintf(buf, sizeof buf, "%s", real);  /* copy: set frees cname */
       nt_set_str((NodeTable *)c->nt, cp, "name", buf);
+      /* (in a module or class body, `P = ::Proc; class P` reopens the top-level Proc, not a P::Proc of its own) */
+      if (!cls_toplevel && nt_kind(c->nt, cp) == NK_ConstantReadNode && is_builtin_class_name(buf)) {
+        nt_node_set_type((NodeTable *)c->nt, cp, "ConstantPathNode");
+        nt_node_set_ref((NodeTable *)c->nt, cp, "parent", -1);
+        nt_node_set_int((NodeTable *)c->nt, cp, "alias_builtin_header", 1);
+      }
       cname = key_name(c, cp);
       cls_leaf = cname;  /* the old leaf pointed into the freed name */
     }
