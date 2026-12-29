@@ -12385,6 +12385,14 @@ static int zsuper_module_native_only(Compiler *c, int id, int mod, const char *n
   }
   NT_FOREACH_KIND(nt, NK_CallNode, a) {
     const char *cn = nt_str(nt, a, "name");
+    /* (and no definer may make a method of the name: define_method's def is not a def scope of the class) */
+    if (cn && (is_define_method_name(cn) || sp_streq(cn, "define_singleton_method"))) {
+      int an = nt_ref(nt, a, "arguments"), ac = 0;
+      const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &ac) : NULL;
+      const char *dv = ac >= 1 ? nt_str(nt, av[0], "value") : NULL;
+      if (!dv || sp_streq(dv, name)) return 0;
+      continue;
+    }
     if (!cn || !is_alias_method_name(cn)) continue;
     int an = nt_ref(nt, a, "arguments"), ac = 0;
     const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &ac) : NULL;
@@ -12413,19 +12421,21 @@ static int zsuper_module_native_only(Compiler *c, int id, int mod, const char *n
     /* (a binding that takes the call: with a rest parameter, a :rest binding, which takes the gathered arguments
        (StringScanner#scan has none); and every binding that may take it answers one type, as bindings told apart
        by the argument's static type (putc(65) answers an Integer, putc("A") a String) give the method no one
-       return type) */
-    int ntake = 0, nrest = 0, same = 1;
+       return type; and at most one fixed-count binding, as two (StringScanner#scan of a Regexp or a String) need
+       the argument's own type, where the parameter may hold either) */
+    int ntake = 0, nrest = 0, nfixed = 0, same = 1;
     const char *ret = NULL;
     for (int i = 0; i < c->n_native_methods; i++) {
       const NativeMethod *m = &c->native_methods[i];
       if (m->class_id != root || m->kind != 0 || !sp_streq(m->name, name)) continue;
       if (s->rest_idx >= 0 ? !m->rest : !native_takes(m, s->nparams)) continue;
       if (m->rest) nrest++;
+      else nfixed++;
       ntake++;
       if (!ret) ret = m->ret ? m->ret : "";
       else if (!sp_streq(ret, m->ret ? m->ret : "")) same = 0;
     }
-    if (!ntake || !same || (s->rest_idx >= 0 && !nrest)) return 0;
+    if (!ntake || !same || nfixed > 1 || (s->rest_idx >= 0 && !nrest)) return 0;
     any = 1;
   }
   return any;

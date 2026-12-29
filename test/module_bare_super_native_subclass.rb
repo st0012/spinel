@@ -43,11 +43,12 @@ p m.write("a", "b", "c")
 p m.string
 
 module Scan
-  def scan(re) = super
+  def getch = super
+  def peek(n) = super
 end
 class Lexer < StringScanner
   include Scan
 end
 l = Lexer.new("abc123")
-p l.scan(/[a-z]+/)
-p l.scan(/\d+/)
+p l.getch
+p l.peek(3)
