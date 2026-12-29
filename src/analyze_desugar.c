@@ -11914,9 +11914,17 @@ static int cvb_lit_name_is(const NodeTable *nt, int a, const char *nm) {
    arguments are literal names (`attr_reader :tag`, `private :call`) changes nm only where one of them names it:
    attr_writer gives nm= and public leaves it as it runs, so neither does. A bare visibility word changes only the
    defs after it, which cvb_gives_name reads. Any other call may. */
+static const char *cvb_sym_or_str(const NodeTable *nt, int n);
 static int cvb_giver_names(const NodeTable *nt, int n, const char *nm) {
   const char *cn = nt_str(nt, n, "name");
   if (!str_in(cn, cvb_method_givers)) return 0;
+  /* (a send of a name written out that gives nothing, `CFG.send(:level=, 1)`) */
+  if (sp_streq(cn, "send") || sp_streq(cn, "__send__") || sp_streq(cn, "public_send")) {
+    int an = 0;
+    const int *av = nt_call_args(nt, n, &an);
+    const char *sv = cvb_sym_or_str(nt, an > 0 ? av[0] : -1);
+    if (sv && !str_in(sv, cvb_method_givers)) return 0;
+  }
   if (sp_streq(cn, "include") || sp_streq(cn, "extend")) return 0;
   if (!str_in(cn, cvb_named_givers)) return 1;
   int an = 0;
@@ -12025,23 +12033,31 @@ static const char *cvb_sym_or_str(const NodeTable *nt, int n) {
   return nt_str(nt, n, k == NK_SymbolNode ? "value" : "content");
 }
 /* May the program set a constant named nm, in any form (`O = Object`, `M::O ||= Object`, `O, X = ...`), or set
-   one by a name it does not write out (`const_set`)? */
+   one by a name it does not write out (`const_set`)?
+   vals: count only a write whose value may be Proc (cvb_value_not_proc), for cvb_const_may_be_proc. */
 static int cvb_call_may_set_const(const NodeTable *nt, const char *nm);
-static int cvb_may_set_const(const NodeTable *nt, const char *nm) {
-  static const NodeKind direct[] = { NK_ConstantWriteNode, NK_ConstantOrWriteNode, NK_ConstantAndWriteNode,
-                                     NK_ConstantOperatorWriteNode, NK_ConstantTargetNode, NK_ConstantPathTargetNode };
+static int cvb_value_not_proc(const NodeTable *nt, int v);
+static int cvb_may_set_const_v(const NodeTable *nt, const char *nm, int vals) {
+  static const NodeKind direct[] = { NK_ConstantTargetNode, NK_ConstantPathTargetNode, NK_ConstantWriteNode,
+                                     NK_ConstantOrWriteNode, NK_ConstantAndWriteNode, NK_ConstantOperatorWriteNode };
   static const NodeKind paths[] = { NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantPathAndWriteNode,
                                     NK_ConstantPathOperatorWriteNode };
+  /* (a target of `O, X = ...` has no value of its own: it always counts) */
   for (int q = 0; q < 6; q++)
     NT_FOREACH_KIND(nt, direct[q], w)
-      if (!nt_str(nt, w, "name") || sp_streq(nt_str(nt, w, "name"), nm)) return 1;
+      if ((!nt_str(nt, w, "name") || sp_streq(nt_str(nt, w, "name"), nm)) &&
+          !(vals && q >= 2 && cvb_value_not_proc(nt, nt_ref(nt, w, "value"))))
+        return 1;
   for (int q = 0; q < 4; q++)
     NT_FOREACH_KIND(nt, paths[q], w) {
       int t = nt_ref(nt, w, "target");
-      if (t < 0 || !nt_str(nt, t, "name") || sp_streq(nt_str(nt, t, "name"), nm)) return 1;
+      if ((t < 0 || !nt_str(nt, t, "name") || sp_streq(nt_str(nt, t, "name"), nm)) &&
+          !(vals && cvb_value_not_proc(nt, nt_ref(nt, w, "value"))))
+        return 1;
     }
   return cvb_call_may_set_const(nt, nm);
 }
+static int cvb_may_set_const(const NodeTable *nt, const char *nm) { return cvb_may_set_const_v(nt, nm, 0); }
 /* May a call of the program set the constant nm (`const_set`, or a send that may be one)? */
 static int cvb_call_may_set_const(const NodeTable *nt, const char *nm) {
   NT_FOREACH_KIND(nt, NK_CallNode, cl) {
@@ -12098,8 +12114,6 @@ static int cvb_own_proc_class(const NodeTable *nt, int cl) {
   if (nt_kind(nt, inner) != NK_ClassNode) return 1;
   return cvb_names_other_ns(nt, nt_ref(nt, inner, "constant_path"));
 }
-/* May the constant reference n name Proc: cvb_names_proc, or a constant the program sets in any form, whose value
-   may be Proc without the text Proc (`Q = -> {}.class`, `Q = Object.const_get(:Proc)`)? */
 /* Is the value v surely no Proc: a literal, or `Class.new`, `Module.new`, `Struct.new` and `Data.define` on a
    constant the program never sets? */
 static int cvb_value_not_proc(const NodeTable *nt, int v) {
@@ -12112,99 +12126,52 @@ static int cvb_value_not_proc(const NodeTable *nt, int v) {
   int r = nt_paren_single(nt, nt_ref(nt, v, "receiver"));
   const char *cn = nt_str(nt, v, "name"), *rn = r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode ? nt_str(nt, r, "name") : NULL;
   if (!cn || !rn || cvb_may_set_const(nt, rn)) return 0;
-  return (sp_streq(cn, "new") && (sp_streq(rn, "Class") || sp_streq(rn, "Module") || sp_streq(rn, "Struct"))) ||
-         (sp_streq(cn, "define") && sp_streq(rn, "Data"));
+  if (sp_streq(cn, "new") && (sp_streq(rn, "Class") || sp_streq(rn, "Module") || sp_streq(rn, "Struct"))) return 1;
+  if (sp_streq(cn, "define") && sp_streq(rn, "Data")) return 1;
+  /* (`Cfg.new` of a class the program opens, whose new is Class#new: an instance, not a class; Spinel takes any
+     `def self.new` or `def new` in the program as one that may be Cfg's) */
+  if (!sp_streq(cn, "new") || sp_streq(rn, "Class")) return 0;
+  int opened = 0;
+  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+    int cp = nt_ref(nt, k, "constant_path");
+    if (cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode && sp_streq(nt_str(nt, cp, "name"), rn)) { opened = 1; break; }
+  }
+  if (!opened) return 0;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) if (sp_streq(nt_str(nt, d, "name"), "new")) return 0;
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) { (void)a; return 0; }
+  NT_FOREACH_KIND(nt, NK_CallNode, cl) {
+    const char *x = nt_str(nt, cl, "name");
+    if (x && (sp_streq(x, "define_singleton_method") || sp_streq(x, "alias_method") || sp_streq(x, "extend") ||
+              sp_streq(x, "define_method") || sp_streq(x, "prepend") || sp_streq(x, "instance_eval") ||
+              sp_streq(x, "singleton_class")))
+      return 0;
+  }
+  NT_FOREACH_KIND(nt, NK_SingletonClassNode, sc) { (void)sc; return 0; }
+  return 1;
 }
-/* May the program set the constant nm to a value that may be Proc: a write of nm whose value is not surely other
-   (cvb_value_not_proc), or one that does not write out the name or the value (`O, X = ...`, `const_set`)? */
-static int cvb_const_may_hold_proc(const NodeTable *nt, const char *nm) {
-  static const NodeKind direct[] = { NK_ConstantWriteNode, NK_ConstantOrWriteNode, NK_ConstantAndWriteNode,
-                                     NK_ConstantOperatorWriteNode };
-  static const NodeKind paths[] = { NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantPathAndWriteNode,
-                                    NK_ConstantPathOperatorWriteNode };
-  static const NodeKind targets[] = { NK_ConstantTargetNode, NK_ConstantPathTargetNode };
-  for (int q = 0; q < 2; q++)
-    NT_FOREACH_KIND(nt, targets[q], w)
-      if (!nt_str(nt, w, "name") || sp_streq(nt_str(nt, w, "name"), nm)) return 1;
-  for (int q = 0; q < 4; q++)
-    NT_FOREACH_KIND(nt, direct[q], w)
-      if ((!nt_str(nt, w, "name") || sp_streq(nt_str(nt, w, "name"), nm)) && !cvb_value_not_proc(nt, nt_ref(nt, w, "value")))
-        return 1;
-  for (int q = 0; q < 4; q++)
-    NT_FOREACH_KIND(nt, paths[q], w) {
-      int t = nt_ref(nt, w, "target");
-      if ((t < 0 || !nt_str(nt, t, "name") || sp_streq(nt_str(nt, t, "name"), nm)) &&
-          !cvb_value_not_proc(nt, nt_ref(nt, w, "value")))
-        return 1;
-    }
-  return cvb_call_may_set_const(nt, nm);
-}
+/* May the constant reference n name Proc: cvb_names_proc, or a constant the program sets to a value that may be
+   Proc without the text Proc (`Q = -> {}.class`, `Q = Object.const_get(:Proc)`)? */
 static int cvb_const_may_be_proc(const NodeTable *nt, int n) {
   if (cvb_names_proc(nt, n)) return 1;
   NodeKind k = n >= 0 ? nt_kind(nt, n) : NK_NilNode;
   if (k != NK_ConstantReadNode && k != NK_ConstantPathNode) return 0;
   const char *nm = nt_str(nt, n, "name");
-  return !nm || cvb_const_may_hold_proc(nt, nm);
-}
-/* Can the program reach Proc's class object other than through a constant: does it name Proc (cvb_names_proc), or
-   ask `.class` or `singleton_class` of a literal or a variable that may hold one (`-> {}.class`, `l.class`), or call
-   const_get? Worked out once in a pass: g_cvb_reach, -1 where not yet. */
-static int g_cvb_reach = -1;
-static int cvb_proc_reachable(const NodeTable *nt) {
-  if (g_cvb_reach >= 0) return g_cvb_reach;
-  int ans = 0;
-  static const NodeKind cks[] = { NK_ConstantReadNode, NK_ConstantPathNode };
-  for (int q = 0; q < 2 && !ans; q++)
-    NT_FOREACH_KIND(nt, cks[q], x) if (cvb_names_proc(nt, x)) { ans = 1; break; }
-  if (!ans)
-    NT_FOREACH_KIND(nt, NK_CallNode, cl) {
-      const char *cn = nt_str(nt, cl, "name");
-      if (!cn || sp_streq(cn, "const_get") || sp_streq(cn, "send") || sp_streq(cn, "__send__") || sp_streq(cn, "public_send")) {
-        /* (a send that names its method: only `send(:class)` and `send(:const_get)` reach it) */
-        if (cn && !sp_streq(cn, "const_get")) {
-          int an = 0;
-          const int *av = nt_call_args(nt, cl, &an);
-          const char *sv = cvb_sym_or_str(nt, an > 0 ? av[0] : -1);
-          if (sv && !sp_streq(sv, "class") && !sp_streq(sv, "singleton_class") && !sp_streq(sv, "const_get")) continue;
-        }
-        ans = 1; break;
-      }
-      if (!sp_streq(cn, "class") && !sp_streq(cn, "singleton_class")) continue;
-      int r = nt_paren_single(nt, nt_ref(nt, cl, "receiver"));
-      NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_NilNode;
-      if (rk == NK_LambdaNode || rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode ||
-          rk == NK_GlobalVariableReadNode || rk == NK_ClassVariableReadNode || rk == NK_CallNode) { ans = 1; break; }
-    }
-  return g_cvb_reach = ans;
-}
-/* May the receiver of the method-giving call n be Proc? A constant that may name it (cvb_const_may_be_proc); any
-   value that is no constant (`base.class_eval { }` in an `included` hook, `-> {}.class.define_method(:[])`); and the
-   self of a call with no receiver, or on self, in a method body, which may run on Proc (`def self.included(base)`,
-   a method of Module). A call of a `class Proc` body is cvb_gives_name's. A false answer here only costs the
-   fold: the word then runs where the program runs (cwl_body). */
-static int cvb_recv_may_be_proc(const NodeTable *nt, int n) {
-  int r = nt_paren_single(nt, nt_ref(nt, n, "receiver"));
-  NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_NilNode;
-  if (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) return cvb_const_may_be_proc(nt, r);
-  if (!cvb_proc_reachable(nt)) return 0;
-  if (r >= 0 && rk != NK_SelfNode) return 1;
-  const int *par = nt_parents_pin(nt);
-  int in_def = 0;
-  for (int p = par[n], d = 0; p >= 0 && d < 4096 && !in_def; p = par[p], d++) in_def = nt_kind(nt, p) == NK_DefNode;
-  nt_parents_unpin(nt);
-  return in_def;
+  return !nm || cvb_may_set_const_v(nt, nm, 1);
 }
 /* The answers of cvb_proc_may_define for call, [] and yield, worked out once in a pass: bit 2i set when known, bit
    2i+1 the answer */
 static unsigned g_cvb_proc_known;
 /* The place of n's top-level statement among the program's, which runs ahead of the later ones; 0 where n stands
-   in none. in_run: set where a def, a block or a lambda holds n, whose body may run after any later statement. */
+   in none, -1 in a BEGIN body. in_run: set where a def, a block, a lambda or an END holds n, whose body may run after
+   any later statement, and where n stands in a file the program requires. */
 static int cvb_top_index(const NodeTable *nt, int n, int *in_run) {
   const int *par = nt_parents_pin(nt);
-  int at = 0, run = 0;
+  int at = 0, run = nt_int(nt, n, "node_file", 0) != 0;
   for (int x = n, d = 0; x >= 0 && d < 4096; x = par[x], d++) {
     NodeKind k = nt_kind(nt, x);
-    if (k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode) run = 1;
+    if (k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_PostExecutionNode) run = 1;
+    /* (a BEGIN body runs ahead of every statement) */
+    if (k == NK_PreExecutionNode) { at = -1; break; }
     int p = par[x];
     if (p >= 0 && nt_kind(nt, p) == NK_StatementsNode && par[p] >= 0 && nt_kind(nt, par[p]) == NK_ProgramNode) {
       int bn = 0;
@@ -12222,42 +12189,118 @@ static int cvb_top_index(const NodeTable *nt, int n, int *in_run) {
 static int g_cvb_at = INT_MAX;
 /* The first place (cvb_top_index) where the program may give Proc the method of each slot of g_cvb_proc_known,
    INT_MAX where none; worked out with the slot. */
-static int g_cvb_first[9];
+static int g_cvb_first[3];
+/* The place (cvb_top_index) from which the giver n may change Proc: -1 (always) in a file the program requires or
+   in a def, a block or a lambda, whose body may run at any time */
+static int cvb_place(const NodeTable *nt, int n) {
+  int run = 0, at = cvb_top_index(nt, n, &run);
+  return run ? -1 : at;
+}
+/* The include (`include`: 0) or prepend (1) that runs the hook def d (`def self.included(base)`), or -1 */
+static int cvb_hook_kind(const NodeTable *nt, int d) {
+  const char *dn = nt_str(nt, d, "name");
+  int r = nt_ref(nt, d, "receiver");
+  if (!dn || r < 0 || nt_kind(nt, r) != NK_SelfNode) return -1;
+  return sp_streq(dn, "included") || sp_streq(dn, "append_features") ? 0
+         : sp_streq(dn, "prepended") || sp_streq(dn, "prepend_features") ? 1 : -1;
+}
+/* The first place where the program mixes the module named mn into Proc with an include (kind 0) or a prepend (1):
+   `class Proc; include M; end`, `Proc.include(M)`. INT_MAX where it never does. */
+static int cvb_mixin_into_proc_at(const NodeTable *nt, const char *mn, int kind) {
+  int first = INT_MAX;
+  const int *par = nt_parents_pin(nt);
+  NT_FOREACH_KIND(nt, NK_CallNode, cl) {
+    const char *cn = nt_str(nt, cl, "name");
+    if (!cn || !sp_streq(cn, kind ? "prepend" : "include")) continue;
+    int an = 0, hit = 0;
+    const int *av = nt_call_args(nt, cl, &an);
+    for (int a = 0; a < an && !hit; a++)
+      hit = nt_kind(nt, av[a]) == NK_ConstantReadNode && sp_streq(nt_str(nt, av[a], "name"), mn);
+    if (!hit) continue;
+    int r = nt_paren_single(nt, nt_ref(nt, cl, "receiver"));
+    NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_NilNode;
+    if (r >= 0 && rk != NK_SelfNode) hit = cvb_const_may_be_proc(nt, r);
+    else {
+      /* (in a class body: the nearest one must open Proc; in a def, the self may be any class) */
+      hit = 0;
+      for (int p = par[cl]; p >= 0; p = par[p]) {
+        NodeKind pk = nt_kind(nt, p);
+        if (pk == NK_DefNode || pk == NK_BlockNode || pk == NK_LambdaNode) { hit = 1; break; }
+        if (pk == NK_ClassNode) { hit = cvb_const_may_be_proc(nt, nt_ref(nt, p, "constant_path")) && !cvb_own_proc_class(nt, p); break; }
+        if (nt_is_class_or_mod_kind(pk) || pk == NK_SingletonClassNode) break;
+      }
+    }
+    if (!hit) continue;
+    int at = cvb_place(nt, cl);
+    if (at < first) first = at;
+  }
+  nt_parents_unpin(nt);
+  return first;
+}
+/* The place from which the method-giving call n may change Proc's own methods, INT_MAX where it surely does not:
+   on a constant that may name Proc (cvb_const_may_be_proc); on `-> {}.class`; and on the parameter of a module's
+   `included` or `prepended` hook, from the first place where the program mixes that module into Proc. A call of a
+   `class Proc` body is cvb_gives_name's. A wrong INT_MAX only keeps the fold, as before. */
+static int cvb_recv_place(const NodeTable *nt, int n) {
+  int r = nt_paren_single(nt, nt_ref(nt, n, "receiver"));
+  NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_NilNode;
+  if (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) return cvb_const_may_be_proc(nt, r) ? cvb_place(nt, n) : INT_MAX;
+  if (rk == NK_CallNode && sp_streq(nt_str(nt, r, "name"), "class") && nt_ref(nt, r, "arguments") < 0) {
+    int lr = nt_paren_single(nt, nt_ref(nt, r, "receiver"));
+    if (lr >= 0 && (nt_kind(nt, lr) == NK_LambdaNode ||
+                    (nt_kind(nt, lr) == NK_CallNode && nt_ref(nt, lr, "receiver") < 0 && nt_name_is2(nt, lr, SYM_PROC_M, SYM_LAMBDA) &&
+                     nt_ref(nt, lr, "block") >= 0)))
+      return cvb_place(nt, n);
+  }
+  if (rk != NK_LocalVariableReadNode) return INT_MAX;
+  const int *par = nt_parents_pin(nt);
+  int d = par[n];
+  while (d >= 0 && nt_kind(nt, d) != NK_DefNode) d = par[d];
+  int m = d >= 0 ? par[d] : -1;
+  while (m >= 0 && !nt_is_class_or_mod_kind(nt_kind(nt, m))) m = par[m];
+  nt_parents_unpin(nt);
+  int kind = d >= 0 ? cvb_hook_kind(nt, d) : -1;
+  if (kind < 0 || m < 0) return INT_MAX;
+  /* (the hook's parameter: the class that mixes the module in) */
+  int ps = nt_ref(nt, d, "parameters"), rn = 0;
+  const int *rq = ps >= 0 ? nt_arr(nt, ps, "requireds", &rn) : NULL;
+  if (rn < 1 || !sp_streq(nt_str(nt, rq[0], "name"), nt_str(nt, r, "name"))) return INT_MAX;
+  int cp = nt_ref(nt, m, "constant_path");
+  const char *mn = cp >= 0 ? nt_str(nt, cp, "name") : NULL;
+  return mn ? cvb_mixin_into_proc_at(nt, mn, kind) : INT_MAX;
+}
 static int cvb_first_known(int slot) { return (g_cvb_proc_known >> (2 * slot)) & 1; }
 static int cvb_first_set(int slot, int first) {
   g_cvb_proc_known |= 1u << (2 * slot);
   g_cvb_first[slot] = first;
   return first != INT_MAX && first <= g_cvb_at;
 }
-/* May the program give Proc its own method nm, which a call of a literal (`lambda { private }[]`) then runs instead
-   of the literal? A `class Proc` body that defines or aliases nm, or changes what it runs some other way, and any
-   such call on a constant that names Proc (`Proc.class_eval`, `Proc.prepend(M)`, `Proc.define_method`). */
-/* written: only where a `class Proc` body or a call on a constant that names Proc (cvb_names_proc) gives it nm, as
-   the program writes it (`class Proc; def yield`): slots 3 to 5 of g_cvb_proc_known */
-static int cvb_proc_may_define_at(const NodeTable *nt, const char *nm, int written) {
-  int slot = (sp_streq(nm, "call") ? 0 : sp_streq(nm, "[]") ? 1 : 2) + (written ? 3 : 0);
+/* May the program give Proc its own method nm before the class body that the pass reads runs (g_cvb_at), which a
+   call of a literal (`lambda { private }[]`) then runs instead of the literal? A `class Proc` body, or a class body
+   through a constant that may hold Proc (`Q = -> {}.class; class Q`), that defines or aliases nm, or changes what it
+   runs some other way, and any such call where cvb_recv_place says it may reach Proc (`Proc.class_eval`,
+   `Proc.prepend(M)`, `base.class_eval` in the `included` hook of a module that Proc includes). */
+static int cvb_proc_may_define(const NodeTable *nt, const char *nm) {
+  int slot = sp_streq(nm, "call") ? 0 : sp_streq(nm, "[]") ? 1 : 2;
   if (cvb_first_known(slot)) return g_cvb_first[slot] != INT_MAX && g_cvb_first[slot] <= g_cvb_at;
   cvb_find_aliases(nt);
-  if (g_cvb_alias_full) return cvb_first_set(slot, 0);
+  if (g_cvb_alias_full) return cvb_first_set(slot, -1);
   int first = INT_MAX, n = 0;
   const int *v = nt_nodes_of_kind(nt, NK_ClassNode, &n);
-  for (int i = 0; i < n && first > 0; i++)
-    if ((written ? cvb_names_proc(nt, nt_ref(nt, v[i], "constant_path"))
-                 : cvb_const_may_be_proc(nt, nt_ref(nt, v[i], "constant_path"))) &&
-        !cvb_own_proc_class(nt, v[i]) && cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm)) {
-      int at = cvb_top_index(nt, v[i], NULL);
+  for (int i = 0; i < n && first >= 0; i++)
+    if (cvb_const_may_be_proc(nt, nt_ref(nt, v[i], "constant_path")) && !cvb_own_proc_class(nt, v[i]) &&
+        cvb_gives_name(nt, nt_ref(nt, v[i], "body"), nm)) {
+      int at = cvb_place(nt, v[i]);
       if (at < first) first = at;
     }
   v = nt_nodes_of_kind(nt, NK_CallNode, &n);
-  for (int i = 0; i < n && first > 0; i++)
-    if (cvb_giver_names(nt, v[i], nm) &&
-        (written ? cvb_names_proc(nt, nt_paren_single(nt, nt_ref(nt, v[i], "receiver"))) : cvb_recv_may_be_proc(nt, v[i]))) {
-      int at = cvb_top_index(nt, v[i], NULL);
+  for (int i = 0; i < n && first >= 0; i++)
+    if (cvb_giver_names(nt, v[i], nm)) {
+      int at = cvb_recv_place(nt, v[i]);
       if (at < first) first = at;
     }
   return cvb_first_set(slot, first);
 }
-static int cvb_proc_may_define(const NodeTable *nt, const char *nm) { return cvb_proc_may_define_at(nt, nm, 0); }
 /* Is the class named nm surely not Module or a subclass of it (Class, Refinement), so that its instances are never
    a namespace whose body could call their methods? Each `class nm` names no superclass, or one that is surely such
    a class too. depth bounds the chain it follows. */
@@ -12715,33 +12758,50 @@ static int cwl_keyed_hash(const NodeTable *nt, int n) {
   nt_walk_preorder(nt, n, cwl_keyed_cb, &f);
   return f;
 }
-/* Does a `class X` body, X a constant other than Proc that may hold it (`Q = P`, `L = -> {}.class`), give Proc nm? */
-/* (worked out once in a pass for call, [] and yield: slots 6 to 8 of g_cvb_proc_known) */
-static int cwl_alias_body_gives(const NodeTable *nt, const char *nm) {
-  int slot = (sp_streq(nm, "call") ? 0 : sp_streq(nm, "[]") ? 1 : 2) + 6;
-  if (cvb_first_known(slot)) return g_cvb_first[slot] != INT_MAX && g_cvb_first[slot] <= g_cvb_at;
-  int first = INT_MAX;
-  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
-    int cp = nt_ref(nt, k, "constant_path");
-    const char *cn = cp >= 0 ? nt_str(nt, cp, "name") : NULL;
-    if (cn && !sp_streq(cn, "Proc") && cvb_const_may_be_proc(nt, cp) && !cvb_own_proc_class(nt, k) &&
-        cvb_gives_name(nt, nt_ref(nt, k, "body"), nm)) {
-      int at = cvb_top_index(nt, k, NULL);
-      if (at < first) first = at;
-    }
-  }
-  return cvb_first_set(slot, first);
-}
 /* The calls whose block runs with a self or a default visibility of its own (`Other.class_eval { }`,
    `Class.new { }`, `define_method(:m) { }`): a word in a literal there does not reach the class body's defs */
 static const char *const cwl_scope_calls[] = {
   "class_eval", "class_exec", "module_eval", "module_exec", "instance_eval", "instance_exec", "new", "define",
   "define_method", "define_singleton_method", "send", "__send__", "public_send", NULL };
-/* Is n the block of a call whose block has a scope of its own (cwl_scope_calls)? par: n's holder */
+/* Is n the block of a call whose block has a scope of its own (cwl_scope_calls)? par: n's holder. `new` and
+   `define` only on Class, Module, Struct and Data; a send by the name it sends, where it writes the name out. */
 static int cwl_scope_block(const NodeTable *nt, int par, int n) {
   if (par < 0 || nt_kind(nt, par) != NK_CallNode || nt_ref(nt, par, "block") != n) return 0;
   const char *cn = nt_str(nt, par, "name");
-  return !cn || str_in(cn, cwl_scope_calls);
+  if (!cn) return 1;
+  if (sp_streq(cn, "send") || sp_streq(cn, "__send__") || sp_streq(cn, "public_send")) {
+    int an = 0;
+    const int *av = nt_call_args(nt, par, &an);
+    cn = cvb_sym_or_str(nt, an > 0 ? av[0] : -1);
+    if (!cn) return 1;
+  }
+  if (sp_streq(cn, "new") || sp_streq(cn, "define")) {
+    int r = nt_paren_single(nt, nt_ref(nt, par, "receiver"));
+    const char *rn = r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode ? nt_str(nt, r, "name") : NULL;
+    return rn && (sp_streq(rn, "Class") || sp_streq(rn, "Module") || sp_streq(rn, "Struct") || sp_streq(rn, "Data"));
+  }
+  return str_in(cn, cwl_scope_calls);
+}
+/* How deep cwl_literal_words and cwl_unfollowed stand in blocks with a scope of their own: a kept call there
+   keeps its word where it is, as before */
+static int g_cwl_scoped;
+/* The calls that define a method or set the visibility of a later def in some other way than a bare word */
+static const char *const cwl_definers[] = {
+  "attr", "attr_reader", "attr_writer", "attr_accessor", "define_method", "alias_method", "module_function",
+  "private_class_method", "public_class_method", NULL };
+static NtWalkAction cwl_defines_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  (void)depth;
+  if (nt_kind(nt, id) == NK_CallNode && nt_ref(nt, id, "receiver") < 0 && str_in(nt_str(nt, id, "name"), cwl_definers)) {
+    *(int *)ud = 1;
+    return NT_WALK_STOP;
+  }
+  return NT_WALK_CONTINUE;
+}
+/* Does n hold a call that defines (cwl_definers)? */
+static int cwl_defines_in(const NodeTable *nt, int n) {
+  int f = 0;
+  nt_walk_preorder(nt, n, cwl_defines_cb, &f);
+  return f;
 }
 /* Is n a call `nil&.foo(...)`, which runs none of its arguments? */
 static int cwl_nil_safe_call(const NodeTable *nt, int n) {
@@ -12750,9 +12810,9 @@ static int cwl_nil_safe_call(const NodeTable *nt, int n) {
 }
 /* Is n a call of a literal where it is written (`-> { private }[]`) that the rewritings above left as written, whose
    literal's word then runs where the program runs the call? 1 where it is; 0 where n is no such call; -1 where its
-   word stays where it is: a `lambda { }` or `proc { }` of the program's own maker, which may make no literal of the
-   block (`alias lambda proc` of a reader), or a `.yield` where the program may give Proc its own yield, which the
-   call does not reach. */
+   word stays where it is, as before: a `lambda { }` or `proc { }` of the program's own maker, which may make no
+   literal of the block; a literal that also defines; a call in a block with a scope of its own; and a call where
+   the program may give Proc its own method of the name. */
 static int cwl_kept_call(Compiler *c, int n) {
   const NodeTable *nt = c->nt;
   if (nt_kind(nt, n) != NK_CallNode || nt_ref(nt, n, "arguments") >= 0 || cvb_block_of(nt, n) >= 0) return 0;
@@ -12763,17 +12823,15 @@ static int cwl_kept_call(Compiler *c, int n) {
   if (nt_kind(nt, r) == NK_CallNode && cvb_own_maker(nt, nt_str(nt, r, "name"))) return -1;
   /* (a literal that holds a def or another call that defines, `-> { private; def a = 1 }[]`, where the word must
      also reach the defs inside it: the word stays where it is, as before) */
-  if (nt_subtree_has_kind(nt, r, NK_DefNode)) return -1;
+  if (nt_subtree_has_kind(nt, r, NK_DefNode) || cwl_defines_in(nt, r)) return -1;
+  if (g_cwl_scoped) return -1;
   /* (...and in a statement whose Hash key may run code ahead of it or after it: `[-> { private }[], {key => 1},
      -> { public }.call]`, where the word stays as written) */
   if (g_cwl_keyed) return -1;
-  /* (a `.yield` where the program writes Proc's own yield, which the call does not reach: as before; where only a
-     call Spinel cannot name may give it one, the call runs the literal, as Spinel's other `.yield` calls do) */
-  if (sp_streq(cn, "yield") && cvb_proc_may_define_at(nt, "yield", 1)) return -1;
-  /* (...and where a class body through a constant other than Proc may give it the name, `Q = P; class Q; def []`:
-     Spinel opens a class of its own there, so the call still runs the literal, and the word stays where it is, as
-     before) */
-  if (cwl_alias_body_gives(nt, cn)) return -1;
+  /* (...and where the program may give Proc its own method of the name before the class body runs: that method
+     runs in place of the literal, and Spinel does not reach it in every form, `Proc.class_eval { def [] }`; the word
+     stays where it is, as before) */
+  if (cvb_proc_may_define(nt, cn)) return -1;
   return 1;
 }
 /* The bare words of the literals in n (in one: whether n stands in a literal), each made the write of global gv
@@ -12803,8 +12861,12 @@ static int cwl_literal_words(Compiler *c, int n, int in, const char *gv) {
     SP_VEC_ENSURE(v, cap, nch + 1, 8);
     v[nch++] = ch;
   }
-  for (int i = 0; i < nch; i++)
-    if (in || !cwl_scope_block(nt, n, v[i])) found += cwl_literal_words(c, v[i], in, gv);
+  for (int i = 0; i < nch; i++) {
+    int sc = !in && cwl_scope_block(nt, n, v[i]);
+    g_cwl_scoped += sc;
+    found += cwl_literal_words(c, v[i], in, gv);
+    g_cwl_scoped -= sc;
+  }
   free(v);
   return found;
 }
@@ -12822,6 +12884,10 @@ static int cwl_word_of(NodeTable *nt, int st, const char *gv, int closed) {
   const char *nm = made >= 0 ? nt_str(nt, made, "value")
                    : nt_kind(nt, st) == NK_DefNode && nt_ref(nt, st, "receiver") < 0 ? nt_str(nt, st, "name") : NULL;
   static const char *const words[] = { "public", "private", "protected" };
+  /* (CRuby keeps these private whatever the word) */
+  static const char *const always_private[] = { "initialize", "initialize_copy", "initialize_clone", "initialize_dup",
+                                                "respond_to_missing?", NULL };
+  if (nm && str_in(nm, always_private)) return -1;
   for (int w = 2; nm && w >= !closed; w--) {
     int sym = ast_sym(nt, nm), call = ast_call_args(nt, -1, words[w], &sym, 1), one = ast_int(nt, w + 1);
     int iff = nt_new_node(nt, "IfNode");
@@ -12874,7 +12940,11 @@ static void cwl_after(NodeTable *nt, int list, int from, const char *gv, int clo
       attr = biv_attr_defs(nt, old[i], &defs, &nd);
     }
     SP_VEC_ENSURE(nb, cap, m + 2 * nd + 4, 16);
-    for (int k = 0; attr && k < nd; k++) { nb[m++] = defs[k]; nb[m++] = cwl_word_of(nt, defs[k], gv, closed); }
+    for (int k = 0; attr && k < nd; k++) {
+      nb[m++] = defs[k];
+      int w = cwl_word_of(nt, defs[k], gv, closed);
+      if (w >= 0) nb[m++] = w;
+    }
     free(defs);
     if (attr) { if (val >= 0) nb[m++] = val; continue; }
     nb[m++] = old[i];
@@ -12920,7 +12990,39 @@ static int cwl_unfollowed(Compiler *c, int n, int params) {
   if (k == NK_BlockNode) params = nt_ref(nt, n, "parameters");
   int ch;
   for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
-    if (!cwl_scope_block(nt, n, ch) && cwl_unfollowed(c, ch, params)) return 1;
+  {
+    int sc = cwl_scope_block(nt, n, ch), un;
+    g_cwl_scoped += sc;
+    un = cwl_unfollowed(c, ch, params);
+    g_cwl_scoped -= sc;
+    if (un) return 1;
+  }
+  return 0;
+}
+/* Does n hold a def or an attribute word that cwl_after does not reach: one that is not a statement of its own
+   (`memo = def b = 2`, `p(attr_reader(:y))`, `private def c`)? Blocks with a scope of their own and the bodies of
+   defs, classes and literals do not count. par: n's holder */
+static int cwl_hidden_def(const NodeTable *nt, int n, int par) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  int stmt = par >= 0 && nt_kind(nt, par) == NK_StatementsNode;
+  if (k == NK_DefNode) return !stmt && nt_ref(nt, n, "receiver") < 0;
+  if (nt_is_class_or_mod_kind(k) || k == NK_SingletonClassNode || k == NK_LambdaNode) return 0;
+  if (k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 && str_in(nt_str(nt, n, "name"), cwl_definers) && !stmt) return 1;
+  /* (`private def c`: the word written out sets the def's own visibility, as CRuby does) */
+  if (k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 && stmt && visibility_of_name(nt_str(nt, n, "name"))) return 0;
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (!cwl_scope_block(nt, n, ch) && cwl_hidden_def(nt, ch, n)) return 1;
+  return 0;
+}
+/* Does the program have its own method_added or singleton_method_added? It sees a def ahead of the word that
+   cwl_after writes after the def. */
+static int cwl_added_hook(const NodeTable *nt) {
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    const char *dn = nt_str(nt, d, "name");
+    if (dn && (sp_streq(dn, "method_added") || sp_streq(dn, "singleton_method_added"))) return 1;
+  }
   return 0;
 }
 static int cwl_defs_after(const NodeTable *nt, const int *bb, int bn, int i) {
@@ -12935,6 +13037,16 @@ static int cwl_body(Compiler *c, int body) {
   const int *bb = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
   while (i < bn && !(g_cwl_keyed = cwl_keyed_hash(nt, bb[i]), cwl_literal_words(c, bb[i], 0, NULL))) i++;
   if (i >= bn || !cwl_defs_after(nt, bb, bn, i)) return 0;
+  /* (where the word cannot follow the run as CRuby's does, it stays where it is, as before: after a bare
+     module_function, which the written word would undo; with a method_added hook; and with a def that is no
+     statement of its own) */
+  for (int k = 0; k < bn; k++) {
+    const char *kn = nt_kind(nt, bb[k]) == NK_CallNode ? nt_str(nt, bb[k], "name") : NULL;
+    if (kn && sp_streq(kn, "module_function") && nt_ref(nt, bb[k], "receiver") < 0 && nt_ref(nt, bb[k], "arguments") < 0)
+      return 0;
+    if (k > i && cwl_hidden_def(nt, bb[k], body)) return 0;
+  }
+  if (cwl_added_hook(nt)) return 0;
   int un = 0;
   for (int k = 0; k < bn && !un; k++) { g_cwl_keyed = cwl_keyed_hash(nt, bb[k]); un = cwl_unfollowed(c, bb[k], -1); }
   if (!un) return 0;
@@ -12958,7 +13070,6 @@ int desugar_called_visibility_block(Compiler *c) {
   g_cvb_word_own = 0;
   g_cvb_nmaker = 0;
   g_cvb_nalias = -1;
-  g_cvb_reach = -1;
   int changed = 0, grown = 0;
   int n0 = nt->count;
   for (int d = 0; d < n0; d++) {
