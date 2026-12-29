@@ -15840,9 +15840,38 @@ static int aseq_self_may_rebind(Compiler *c, int id) {
     blk = nt_is_block_kind(nt_kind(nt, a));
   if (!blk) return 0;
   if (ie_class_of(c, id) != -1) return 1;
-  NT_FOREACH_KIND(nt, NK_CallNode, u)
-    if (nt_name_is2(nt, u, SYM_INSTANCE_EVAL, SYM_INSTANCE_EXEC)) return 1;
+  /* (one scan for each tree: a call of either name, also through send with a literal or computed name) */
+  static const Compiler *memo_c; static int memo_n = -1, memo_v; static unsigned memo_ver;
+  if (memo_c == c && memo_n == nt->count && memo_ver == nt->version) return memo_v;
+  int v = 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, u) {
+    const char *m = nt_str(nt, u, "name");
+    if (!m) continue;
+    if (sp_streq(m, "instance_eval") || sp_streq(m, "instance_exec")) { v = 1; break; }
+    if (sp_streq(m, "send") || sp_streq(m, "__send__") || sp_streq(m, "public_send")) {
+      int argc = 0; const int *argv = nt_call_args(nt, u, &argc);
+      const char *n = argc > 0 ? an_literal_name(nt, argv[0]) : NULL;
+      if (argc > 0 && (!n || sp_streq(n, "instance_eval") || sp_streq(n, "instance_exec"))) { v = 1; break; }
+    }
+  }
+  memo_c = c; memo_n = nt->count; memo_ver = nt->version; memo_v = v;
+  return v;
+}
+/* Is id the value of a return, or was it (a def's last `return x` is read as x, and the return may still hold it)? */
+static int aseq_under_return(const NodeTable *nt, int id) {
+  NT_FOREACH_KIND(nt, NK_ReturnNode, r) {
+    int an = 0; const int *av = nt_call_args(nt, r, &an);
+    for (int i = 0; i < an; i++) if (av[i] == id) return 1;
+  }
   return 0;
+}
+/* Does the program give any method the name step or %? Kept for each tree. */
+static int aseq_step_touched(Compiler *c) {
+  static const Compiler *memo_c; static int memo_n = -1, memo_k = -1, memo_v; static unsigned memo_ver;
+  if (memo_c == c && memo_n == c->nt->count && memo_ver == c->nt->version && memo_k == c->nclasses) return memo_v;
+  int v = an_prog_touches_method(c, "step") || an_prog_touches_method(c, "%");
+  memo_c = c; memo_n = c->nt->count; memo_ver = c->nt->version; memo_k = c->nclasses; memo_v = v;
+  return v;
 }
 
 /* The leaf operands of the blockless step call er: a Range receiver's ends (else the receiver itself) and each
@@ -15939,13 +15968,12 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
      sequence read the same values, whatever the block or a closure it calls writes, and each operand runs once.
      A break that leaves the block gives the call its own value: there the fold stays as it is. */
   int aseq_again = -1, aseq_w[8], aseq_l[8], aseq_nw = 0;
-  if ((sp_streq(ern, "__aseq_step") || (sp_streq(ern, "step") && an_step_answers_aseq(c, er))) &&
-      !ct_value_discarded(nt, nt_parents(nt), id)) {
+  if (sp_streq(ern, "step") && an_step_answers_aseq(c, er) && !ct_value_discarded(nt, nt_parents(nt), id)) {
     int blk = nt_ref(nt, id, "block"), leaf[8], in[8];
     int nl = vp_first_jump(nt, nt_ref(nt, blk, "body"), VJ_BREAK) < 0 ? aseq_leaves(nt, er, leaf, in, 8) : 0;
     /* (a program's step or % may run on the Range, by prepend too: built again, it would run twice) */
-    int own = an_prog_touches_method(c, "step") || an_prog_touches_method(c, "%");
-    Scope *sc = nl > 0 && !own && aseq_attached(nt, id) && !aseq_self_may_rebind(c, id) ? comp_scope_of(c, id) : NULL;
+    Scope *sc = nl > 0 && !aseq_step_touched(c) && aseq_attached(nt, id) && !aseq_under_return(nt, id) &&
+                !aseq_self_may_rebind(c, id) ? comp_scope_of(c, id) : NULL;
     if (sc) {
       int cbase = nt->count;
       for (int k = 0; k < nl; k++) {
