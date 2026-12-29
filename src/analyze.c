@@ -15874,6 +15874,42 @@ static int aseq_step_touched(Compiler *c) {
   return v;
 }
 
+/* Is id the last value of a block whose call drops every value the block answers (`n.times { r.step(s).each { } }`),
+   also through the arms of an if, a begin or parentheses? */
+static int aseq_block_answer_dropped(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const int *parent = nt_parents(nt);
+  for (int cur = id;;) {
+    int p = parent[cur];
+    if (p < 0) return 0;
+    switch (nt_kind(nt, p)) {
+    case NK_StatementsNode: {
+      int n = 0;
+      const int *b = nt_arr(nt, p, "body", &n);
+      if (n < 1 || b[n - 1] != cur) return 0;
+      cur = p; continue;
+    }
+    case NK_IfNode: case NK_UnlessNode: case NK_ElseNode: case NK_BeginNode: case NK_ParenthesesNode:
+      if (nt_ref(nt, p, "predicate") == cur) return 0;
+      cur = p; continue;
+    case NK_BlockNode: {
+      int call = parent[p];
+      return call >= 0 && nt_kind(nt, call) == NK_CallNode && nt_ref(nt, call, "block") == p && an_block_value_dropped(c, call);
+    }
+    default: return 0;
+    }
+  }
+}
+/* Does the program give any method the name each (an ArithmeticSequence's own each, by a constant of any name), or
+   take CRuby's away? Kept for each tree. */
+static int aseq_each_touched(Compiler *c) {
+  static const Compiler *memo_c; static int memo_n = -1, memo_k = -1, memo_v; static unsigned memo_ver;
+  if (memo_c == c && memo_n == c->nt->count && memo_ver == c->nt->version && memo_k == c->nclasses) return memo_v;
+  int v = an_prog_touches_method(c, "each");
+  memo_c = c; memo_n = c->nt->count; memo_ver = c->nt->version; memo_k = c->nclasses; memo_v = v;
+  return v;
+}
+
 /* Does the program call a method list or an ivar reflection (methods, instance_variables, ...) anywhere, also through
    send? Spinel refuses those on a sequence value, where the old fold's Range answers them. Kept for each tree. */
 static int aseq_reflection_called(Compiler *c) {
@@ -15993,16 +16029,18 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
      Each operand that is not a number literal or nil is held first in a local of its own, so the walk and the
      sequence read the same values, whatever the block or a closure it calls writes, and each operand runs once.
      A break that leaves the block gives the call its own value: there the fold stays as it is. So it does where the
-     value is a def's answer that no call reads, and where the program changes Enumerator's or its subclasses' methods
-     (an own ArithmeticSequence#each that calls super answers the receiver, as the fold does). */
+     value is a def's answer that no call reads or a block's that its call drops, where the program changes
+     Enumerator's or its subclasses' methods, and where it defines an each (an own ArithmeticSequence#each that calls
+     super answers the receiver, as the fold does, and a constant of any name may reach the class). */
   int aseq_again = -1, aseq_w[8], aseq_l[8], aseq_nw = 0;
   if (sp_streq(ern, "step") && an_step_answers_aseq(c, er) && !ct_value_discarded(nt, nt_parents(nt), id) &&
-      !ct_def_answer_unread(nt, nt_parents(nt), id)) {
+      !ct_def_answer_unread(nt, nt_parents(nt), id) && !aseq_block_answer_dropped(c, id)) {
     int blk = nt_ref(nt, id, "block"), leaf[8], in[8];
     int nl = vp_first_jump(nt, nt_ref(nt, blk, "body"), VJ_BREAK) < 0 ? aseq_leaves(nt, er, leaf, in, 8) : 0;
     /* (a program's step or % may run on the Range, by prepend too: built again, it would run twice) */
     Scope *sc = nl > 0 && !aseq_step_touched(c) && aseq_attached(nt, id) && !aseq_under_return(nt, id) &&
-                !aseq_self_may_rebind(c, id) && !aseq_reflection_called(c) && !cplan_enum_subs_edited(c) ? comp_scope_of(c, id) : NULL;
+                !aseq_self_may_rebind(c, id) && !aseq_reflection_called(c) && !cplan_enum_subs_edited(c) &&
+                !aseq_each_touched(c) ? comp_scope_of(c, id) : NULL;
     if (sc) {
       int cbase = nt->count;
       for (int k = 0; k < nl; k++) {
