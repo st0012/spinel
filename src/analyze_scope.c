@@ -12376,6 +12376,28 @@ static int zsuper_module_native_only(Compiler *c, int id, int mod, const char *n
         !sp_streq(nt_str(nt, call, "name"), "include"))
       return 0;
   }
+  /* (no alias takes the name, and no class below the native class has a def of its own of it: a call that reaches
+     the native method's own path (print, puts) skips such a def, where a bare super that raises was loud) */
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) {
+    int on = nt_ref(nt, a, "old_name");
+    const char *ov = on >= 0 ? nt_str(nt, on, "value") : NULL;
+    if (!ov || sp_streq(ov, name)) return 0;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, a) {
+    const char *cn = nt_str(nt, a, "name");
+    if (!cn || !is_alias_method_name(cn)) continue;
+    int an = nt_ref(nt, a, "arguments"), ac = 0;
+    const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &ac) : NULL;
+    const char *ov = ac >= 2 ? nt_str(nt, av[1], "value") : NULL;
+    if (!ov || sp_streq(ov, name)) return 0;
+  }
+  for (int i = 0; i < c->nscopes; i++) {
+    const Scope *o = &c->scopes[i];
+    if (o->class_id < 0 || o->is_cmethod || o->origin_module_ci > 0 || !o->name || o->def_node < 0) continue;
+    const char *on = nt_str(nt, o->def_node, "name");
+    const ClassInfo *oc = &c->classes[o->class_id];
+    if (on && sp_streq(on, name) && !comp_class_is_module(c, oc) && oc->nsub_root > 0) return 0;
+  }
   int any = 0;
   for (int k = 0; k < c->nclasses; k++) {
     const ClassInfo *ki = &c->classes[k];
@@ -12388,8 +12410,22 @@ static int zsuper_module_native_only(Compiler *c, int id, int mod, const char *n
        takes the method's parameters: else the write-out would skip an ArgumentError) */
     int root = ki->nsub_root - 1;
     if (ki->parent != root) return 0;
-    int nm = s->rest_idx < 0 ? comp_native_method_find(c, root, name, s->nparams, 0) : 0;
-    if (nm < 0 || (s->rest_idx < 0 && !native_takes(&c->native_methods[nm], s->nparams))) return 0;
+    /* (a binding that takes the call: with a rest parameter, a :rest binding, which takes the gathered arguments
+       (StringScanner#scan has none); and every binding that may take it answers one type, as bindings told apart
+       by the argument's static type (putc(65) answers an Integer, putc("A") a String) give the method no one
+       return type) */
+    int ntake = 0, nrest = 0, same = 1;
+    const char *ret = NULL;
+    for (int i = 0; i < c->n_native_methods; i++) {
+      const NativeMethod *m = &c->native_methods[i];
+      if (m->class_id != root || m->kind != 0 || !sp_streq(m->name, name)) continue;
+      if (s->rest_idx >= 0 ? !m->rest : !native_takes(m, s->nparams)) continue;
+      if (m->rest) nrest++;
+      ntake++;
+      if (!ret) ret = m->ret ? m->ret : "";
+      else if (!sp_streq(ret, m->ret ? m->ret : "")) same = 0;
+    }
+    if (!ntake || !same || (s->rest_idx >= 0 && !nrest)) return 0;
     any = 1;
   }
   return any;
