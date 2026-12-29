@@ -33047,6 +33047,89 @@ static int lr_feat_has_kind(const NodeTable *nt, int node, NodeKind k) {
     if (lr_feat_has_kind(nt, ch, k)) return 1;
   return 0;
 }
+/* Is the hook def lr_fq_dn the program's only def of its name, and does no Symbol or String in the program name it
+   (alias, undef, remove_method, define_method, send)? Then its super reaches Module's own hook, and the hook left unrun
+   is the mixin itself. A second def, `module P; def append_features(b)` that M extends, a reopening under a condition,
+   or `class Module` with its own, may run code the hook left unrun would drop */
+/* The name of the module or class whose own (singleton) method def d makes, as the source writes it: `def self.m` in
+   `module N`, `def N.m`, a def in `class << self` of N's body or in `class << N`. NULL for an instance method's def or
+   one whose owner the source does not name plainly */
+static const char *lr_fq_def_sg_owner(Compiler *c, const NodeTable *nt, int d) {
+  int np = 0;
+  const int *up = elab_node_parents(c, &np);
+  if (!up || d < 0 || d >= np) return NULL;
+  int rv = nt_ref(nt, d, "receiver"), self_of = -1;
+  if (rv >= 0) {
+    if (nt_kind(nt, rv) == NK_ConstantReadNode) return nt_str(nt, rv, "name");
+    if (nt_kind(nt, rv) != NK_SelfNode) return NULL;
+    self_of = up[d];
+  } else {
+    int a = up[d];
+    while (a >= 0 && a < np && nt_kind(nt, a) != NK_SingletonClassNode) {
+      NodeKind ak = nt_kind(nt, a);
+      if (ak == NK_DefNode || ak == NK_ModuleNode || ak == NK_ClassNode) return NULL;
+      a = up[a];
+    }
+    if (a < 0 || a >= np) return NULL;
+    int ex = nt_ref(nt, a, "expression");
+    if (ex >= 0 && nt_kind(nt, ex) == NK_ConstantReadNode) return nt_str(nt, ex, "name");
+    if (ex < 0 || nt_kind(nt, ex) != NK_SelfNode) return NULL;
+    self_of = up[a];
+  }
+  int m = self_of;
+  while (m >= 0 && m < np && nt_kind(nt, m) != NK_ModuleNode && nt_kind(nt, m) != NK_ClassNode) {
+    if (nt_kind(nt, m) == NK_DefNode || nt_kind(nt, m) == NK_SingletonClassNode) return NULL;
+    m = up[m];
+  }
+  if (m < 0 || m >= np) return NULL;
+  int cp = nt_ref(nt, m, "constant_path");
+  return cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode ? nt_str(nt, cp, "name") : NULL;
+}
+static int lr_fq_hook_sole(const NodeTable *nt, const char *name) {
+  if (!name || !lr_fq_dnc) return 0;
+  Compiler *c = lr_fq_dnc;
+  /* (a class method of the same name on another module, that module's own hook, is not on this one's chain) */
+  const char *own = lr_fq_def_sg_owner(c, nt, lr_fq_dn);
+  if (!own) return 0;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    if (d == lr_fq_dn || !lr_fq_name_is(nt, d, name)) continue;
+    const char *o = lr_fq_def_sg_owner(c, nt, d);
+    if (!o || sp_streq(o, own)) return 0;
+  }
+  static const NodeKind ks[] = { NK_SymbolNode, NK_StringNode };
+  for (int i = 0; i < 2; i++) {
+    NT_FOREACH_KIND(nt, ks[i], v) {
+      const char *vn = vis_arg_name(nt, v);
+      if (vn && sp_streq(vn, name)) return 0;
+    }
+  }
+  /* (and every mixin of the module is a plain one: not in the module's own body, `module M; include M; end`, whose
+     cyclic include raises ArgumentError, nor in a class_eval-like block, whose `included` hook the expansion skips) */
+  int np = 0;
+  const int *up = elab_node_parents(c, &np);
+  static const char *const mixers[] = { "include", "prepend", "extend" };
+  for (int k = 0; k < 3; k++)
+    for (int id = an_calls_named_first(c, mixers[k]); id >= 0; id = an_calls_named_next(id)) {
+      int an = 0, hit = 0;
+      const int *av = nt_call_args(nt, id, &an);
+      for (int i = 0; i < an; i++) hit |= nt_kind(nt, av[i]) == NK_ConstantReadNode && sp_streq(nt_str(nt, av[i], "name"), own);
+      if (!hit) continue;
+      for (int a = id < np ? up[id] : -1; a >= 0 && a < np; a = up[a]) {
+        NodeKind ak = nt_kind(nt, a);
+        if (ak == NK_ModuleNode) {
+          int cp = nt_ref(nt, a, "constant_path");
+          if (cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode && sp_streq(nt_str(nt, cp, "name"), own)) return 0;
+        }
+        if (ak == NK_BlockNode && a < np && up[a] >= 0 && nt_kind(nt, up[a]) == NK_CallNode) {
+          const char *bn = nt_str(nt, up[a], "name");
+          if (bn && (sp_streq(bn, "class_eval") || sp_streq(bn, "module_eval") || sp_streq(bn, "class_exec") ||
+                     sp_streq(bn, "module_exec") || sp_streq(bn, "instance_eval") || sp_streq(bn, "instance_exec")))
+            return 0;
+        }
+      }
+    }
+  return 1;
+}
 /* Is x a parameter of the hook def lr_fq_dn (any kind)? */
 static int lr_fq_is_param(const NodeTable *nt, const char *x) {
   int ps = lr_fq_dn >= 0 ? nt_ref(nt, lr_fq_dn, "parameters") : -1;
@@ -33068,7 +33151,8 @@ static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
   /* (a write of a literal, or of a local's value, to a local that is no parameter of the hook: `x = 1`. It runs no
      code, and a super reads no such local as the hook's own: lr_feat_fwd_local_ok. Only where the hook's def is known,
      lr_fq_dn) */
-  if (k == NK_LocalVariableWriteNode && lr_fq_dn >= 0 && !lr_fq_is_param(nt, nt_str(nt, s, "name"))) {
+  if (k == NK_LocalVariableWriteNode && lr_fq_dn >= 0 && !lr_fq_is_param(nt, nt_str(nt, s, "name")) &&
+      lr_fq_hook_sole(nt, nt_str(nt, lr_fq_dn, "name"))) {
     int v = nt_ref(nt, s, "value");
     NodeKind vk = v >= 0 ? nt_kind(nt, v) : NK_NONE;
     if (vk == NK_NilNode || vk == NK_TrueNode || vk == NK_FalseNode || vk == NK_SymbolNode || vk == NK_IntegerNode ||
