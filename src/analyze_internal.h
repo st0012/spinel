@@ -1377,7 +1377,8 @@ int ct_table_each_changed(const NodeTable *nt, const int *parent, int count, con
 void ct_table_each_memo_reset(void);
 int ct_table_each_changed_now(NodeTable *nt, const char *cls, const char *meth);   /* the same of the whole table, kept as a step appends nodes */
 int ct_in_walk_loop_block(const NodeTable *nt, const int *parent, int call);   /* a call in a loop the walk may run (analyze_ct.c) */
-int ct_value_discarded(const NodeTable *nt, const int *parent, int id);   /* nothing reads the value of `id` (analyze_ct.c) */
+int ct_value_discarded(const NodeTable *nt, const int *parent, int id);
+int ct_def_answer_unread(const NodeTable *nt, const int *parent, int id);   /* a def's value no call reads */   /* nothing reads the value of `id` (analyze_ct.c) */
 
 /* ---- the lowering table (analyze_lower.c, #9898) ----
    The rewrites the load stage makes are the rows of one table, run by one

@@ -2427,7 +2427,7 @@ int ct_value_discarded(const NodeTable *nt, const int *parent, int id) {
    point `at` reads: the program has one def of the name, spells the name only
    to call it, and drops the answer of each such call (`names`, `NAMES.each
    { .. }` as a macro's last statement)? */
-static int ct_answer_unread(const NodeTable *nt, const int *parent, int count, int id, const CtLoopAt *at) {
+static int ct_answer_unread_from(const NodeTable *nt, const int *parent, int count, int id, const CtLoopAt *at, int all) {
   int d = parent[id];
   for (; d >= 0 && nt_kind(nt, d) != NK_DefNode; d = parent[d])
     switch (nt_kind(nt, d)) {
@@ -2435,7 +2435,7 @@ static int ct_answer_unread(const NodeTable *nt, const int *parent, int count, i
     case NK_BeginNode: break;
     default: return 0;
     }
-  const char *nm = at && d >= 0 ? nt_str(nt, d, "name") : NULL;
+  const char *nm = (at || all) && d >= 0 ? nt_str(nt, d, "name") : NULL;
   /* (a conversion, an operator and these run without a call that names them) */
   if (!nm || !strncmp(nm, "to_", 3) || !(isalpha((unsigned char)nm[0]) || nm[0] == '_') || sp_streq(nm, "coerce") ||
       sp_streq(nm, "method_missing") || sp_streq(nm, "const_missing") || sp_streq(nm, "each")) return 0;
@@ -2447,13 +2447,20 @@ static int ct_answer_unread(const NodeTable *nt, const int *parent, int count, i
       continue;
     }
     const char *cn = k == NK_CallNode ? nt_str(nt, n, "name") : NULL;
-    if (!cn || (!sp_streq(cn, nm) && !is_send_or_method(cn)) || ct_runs_after(nt, parent, at, n)) continue;
+    if (!cn || (!sp_streq(cn, nm) && !is_send_or_method(cn)) || (at && ct_runs_after(nt, parent, at, n))) continue;
     if (sp_streq(cn, nm)) { if (!ct_value_discarded(nt, parent, n)) return 0; continue; }
     int an = 0;
     const int *av = nt_call_args(nt, n, &an);
     if (an < 1 || (nt_kind(nt, av[0]) != NK_SymbolNode && nt_kind(nt, av[0]) != NK_StringNode)) return 0;
   }
   return 1;
+}
+static int ct_answer_unread(const NodeTable *nt, const int *parent, int count, int id, const CtLoopAt *at) {
+  return ct_answer_unread_from(nt, parent, count, id, at, 0);
+}
+/* Is `id` the value of a def alone, whose answer no call of the program reads (ct_answer_unread at any point)? */
+int ct_def_answer_unread(const NodeTable *nt, const int *parent, int id) {
+  return ct_answer_unread_from(nt, parent, nt->count, id, NULL, 1);
 }
 /* Use `id` of the constant named leaf `name` (a node of the facts' map):
    1 a write of it, 0 a use that cannot change the object the constant

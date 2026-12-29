@@ -15992,14 +15992,17 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
      receiver. Where the value is read, the sequence is built again after the walk: `(r.step(s) { }; r.step(s))`.
      Each operand that is not a number literal or nil is held first in a local of its own, so the walk and the
      sequence read the same values, whatever the block or a closure it calls writes, and each operand runs once.
-     A break that leaves the block gives the call its own value: there the fold stays as it is. */
+     A break that leaves the block gives the call its own value: there the fold stays as it is. So it does where the
+     value is a def's answer that no call reads, and where the program changes Enumerator's or its subclasses' methods
+     (an own ArithmeticSequence#each that calls super answers the receiver, as the fold does). */
   int aseq_again = -1, aseq_w[8], aseq_l[8], aseq_nw = 0;
-  if (sp_streq(ern, "step") && an_step_answers_aseq(c, er) && !ct_value_discarded(nt, nt_parents(nt), id)) {
+  if (sp_streq(ern, "step") && an_step_answers_aseq(c, er) && !ct_value_discarded(nt, nt_parents(nt), id) &&
+      !ct_def_answer_unread(nt, nt_parents(nt), id)) {
     int blk = nt_ref(nt, id, "block"), leaf[8], in[8];
     int nl = vp_first_jump(nt, nt_ref(nt, blk, "body"), VJ_BREAK) < 0 ? aseq_leaves(nt, er, leaf, in, 8) : 0;
     /* (a program's step or % may run on the Range, by prepend too: built again, it would run twice) */
     Scope *sc = nl > 0 && !aseq_step_touched(c) && aseq_attached(nt, id) && !aseq_under_return(nt, id) &&
-                !aseq_self_may_rebind(c, id) && !aseq_reflection_called(c) ? comp_scope_of(c, id) : NULL;
+                !aseq_self_may_rebind(c, id) && !aseq_reflection_called(c) && !cplan_enum_subs_edited(c) ? comp_scope_of(c, id) : NULL;
     if (sc) {
       int cbase = nt->count;
       for (int k = 0; k < nl; k++) {

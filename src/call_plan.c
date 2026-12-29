@@ -43398,6 +43398,7 @@ int cplan_enum_subs_edited(Compiler *c) {
   int v = 0;
   for (int id = 0; id < nt->count && !v; id++) {
     NodeKind k = nt_kind(nt, id);
+    if (nt_int(nt, id, "node_bi", 0)) continue;   /* (builtins/enumerable.rb's own `module Enumerable` is CRuby's) */
     if (k == NK_ClassNode || k == NK_ModuleNode) v = enum_sub_edit_name(enum_sub_const_name(c, nt_ref(nt, id, "constant_path")));
     else if (k == NK_CallNode) {
       int r = nt_ref(nt, id, "receiver");
