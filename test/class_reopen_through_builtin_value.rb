@@ -6,25 +6,22 @@ Q = P
 class Q
   def via_chain = :chain
 end
-p(-> {}.via_chain)
 
 R = [].class
 class R
   def via_class = :array
+  def self.made = :made
 end
-p [1].via_class
 
 L = -> {}.class
 class L
   def [](*) = :own
 end
-p(-> { 1 }[])
 
 X = Hash.itself
 class X
   def via_itself = :hash
 end
-p({}.via_itself)
 
 module M
   S = ::String
@@ -32,5 +29,11 @@ module M
     def via_module = :string
   end
 end
+
+p(-> {}.via_chain)
+p [1].via_class, R.made, R.new.via_class
+p(-> { 1 }[])
+p({}.via_itself)
 p "a".via_module
-p Q.equal?(Proc), M::S.equal?(String)
+p Q.equal?(Proc), R.equal?(Array), L.equal?(Proc), X.equal?(Hash), M::S.equal?(String)
+p R.method_defined?(:via_class), X.instance_methods(false).include?(:via_itself)
