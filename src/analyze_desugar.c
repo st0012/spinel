@@ -53778,6 +53778,24 @@ static int prim_alias_call_passes_on(const NodeTable *nt, int id) {
    not take, and the call raised NoMethodError. A class on the receiver's
    chain defining the builtin's name keeps the alias: in CRuby the alias
    still reaches the builtin's. */
+/* An attr reader of the builtin's name od in a class below ak, the class of the alias: the alias still names the
+   builtin's method there, as a def of the name below it does, so the call keeps the alias. A reader in ak, in a module
+   or above ak (which the alias may have taken) keeps the rename. So does a call with no block of a method whose blockless
+   builtin row answers an Enumerator: the Enumerator would call the name again, the reader. */
+static int alias_reader_below(Compiler *c, int id, int k, int ak, const char *od) {
+  int dc = -1;
+  if (ak < 0 || ak >= c->nclasses || !comp_reader_in_chain(c, k, od, &dc)) return 0;
+  if (dc < 0 || dc >= c->nclasses || dc == ak || comp_class_is_module(c, &c->classes[dc]) || !is_descendant(c, dc, ak))
+    return 0;
+  if (nt_ref(c->nt, id, "block") < 0) {
+    for (int i = 0, n = bop_row_count(); i < n; i++) {
+      const BuiltinOp *op = bop_row(i);
+      if (op->block == BF_NONE && op->result == TY_ENUMERATOR && op->name && sp_streq(op->name, od)) return 0;
+    }
+  }
+  return 1;
+}
+
 int desugar_builtin_alias_calls(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int any_aob = 0;
@@ -53832,7 +53850,7 @@ int desugar_builtin_alias_calls(Compiler *c) {
     int mi = call_target(c, id, k, nm, 0, NULL);
     if (mi < 0 || c->scopes[mi].def_node < 0) continue;
     const char *od = nt_str(nt, c->scopes[mi].def_node, "alias_of_builtin");
-    if (!od || call_target(c, id, k, od, CT_METHODS, NULL) >= 0) continue;
+    if (!od || call_target(c, id, k, od, CT_METHODS, NULL) >= 0 || alias_reader_below(c, id, k, c->scopes[mi].class_id, od)) continue;
     /* (an undef or a remove_method of the builtin's name takes nothing from the alias, whose forwarder calls the builtin) */
     if (elab_name_may_be_gone(c, od)) continue;
     if (recv >= 0) {
