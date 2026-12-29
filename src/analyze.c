@@ -15809,6 +15809,26 @@ static int demr_rewrite_default_hash(Compiler *c, NodeTable *nt, int id,
   return 1;
 }
 
+/* Does node par hold node ch as a child? */
+static int aseq_holds(const NodeTable *nt, int par, int ch) {
+  int nr = nt_num_refs(nt, par);
+  for (int i = 0; i < nr; i++) if (nt_ref_at(nt, par, i) == ch) return 1;
+  int na = nt_num_arrs(nt, par);
+  for (int i = 0; i < na; i++) {
+    int m = 0; const int *ids = nt_arr_at(nt, par, i, &m);
+    for (int j = 0; j < m; j++) if (ids[j] == ch) return 1;
+  }
+  return 0;
+}
+/* Is id still in the tree: does each parent on the way up hold the node below it? (A pass that moves a node,
+   such as a def's last `return x` read as x, can leave the parent map at the node it left.) */
+static int aseq_attached(NodeTable *nt, int id) {
+  const int *par = nt_parents(nt);
+  if (!par) return 0;
+  for (int a = id, d = 0; par[a] >= 0; a = par[a], d++)
+    if (d > 4096 || !aseq_holds(nt, par[a], a)) return 0;
+  return 1;
+}
 /* Is the each call id in a block that an instance_eval or instance_exec may run with another self? The rebuilt
    sequence is a call with no receiver, which such a self does not answer (as for a held one). */
 static int aseq_self_may_rebind(Compiler *c, int id) {
@@ -15923,7 +15943,9 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
       !ct_value_discarded(nt, nt_parents(nt), id)) {
     int blk = nt_ref(nt, id, "block"), leaf[8], in[8];
     int nl = vp_first_jump(nt, nt_ref(nt, blk, "body"), VJ_BREAK) < 0 ? aseq_leaves(nt, er, leaf, in, 8) : 0;
-    Scope *sc = nl > 0 && !aseq_self_may_rebind(c, id) ? comp_scope_of(c, id) : NULL;
+    /* (a program's step or % may run on the Range, by prepend too: built again, it would run twice) */
+    int own = an_prog_touches_method(c, "step") || an_prog_touches_method(c, "%");
+    Scope *sc = nl > 0 && !own && aseq_attached(nt, id) && !aseq_self_may_rebind(c, id) ? comp_scope_of(c, id) : NULL;
     if (sc) {
       int cbase = nt->count;
       for (int k = 0; k < nl; k++) {
@@ -15994,7 +16016,12 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
     if (up >= 0 && st >= 0 && pn >= 0) {
       int body[10], nb = 0;
       for (int k = 0; k < aseq_nw; k++) body[nb++] = aseq_w[k];
-      body[nb++] = id;
+      /* (the walk keeps its value form, which a statement loses: the loop in chunks) */
+      char wn[64];
+      snprintf(wn, sizeof wn, "__aseqw_%s", comp_node_tag(c, id));
+      Scope *wsc = comp_scope_of(c, id);
+      if (wsc) scope_local_intern(wsc, wn);
+      body[nb++] = wsc ? ast_lvar_write(nt, wn, id) : id;
       body[nb++] = aseq_again;
       nt_node_set_arr(nt, st, "body", body, nb);
       nt_node_set_ref(nt, pn, "body", st);
