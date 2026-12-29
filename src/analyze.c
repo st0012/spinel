@@ -15874,6 +15874,32 @@ static int aseq_step_touched(Compiler *c) {
   return v;
 }
 
+/* Does the program call a method list or an ivar reflection (methods, instance_variables, ...) anywhere, also through
+   send? Spinel refuses those on a sequence value, where the old fold's Range answers them. Kept for each tree. */
+static int aseq_reflection_called(Compiler *c) {
+  static const char *const names[] = { "methods", "public_methods", "private_methods", "protected_methods",
+    "singleton_methods", "instance_variables", "instance_variable_get", "instance_variable_set",
+    "instance_variable_defined?", "remove_instance_variable", NULL };
+  const NodeTable *nt = c->nt;
+  static const Compiler *memo_c; static int memo_n = -1, memo_v; static unsigned memo_ver;
+  if (memo_c == c && memo_n == nt->count && memo_ver == nt->version) return memo_v;
+  int v = 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, u) {
+    const char *m = nt_str(nt, u, "name");
+    if (!m) continue;
+    if (sp_streq(m, "send") || sp_streq(m, "__send__") || sp_streq(m, "public_send")) {
+      int argc = 0; const int *argv = nt_call_args(nt, u, &argc);
+      m = argc > 0 ? an_literal_name(nt, argv[0]) : NULL;
+      if (argc > 0 && !m) { v = 1; break; }
+      if (!m) continue;
+    }
+    for (int i = 0; names[i] && !v; i++) v = sp_streq(m, names[i]);
+    if (v) break;
+  }
+  memo_c = c; memo_n = nt->count; memo_ver = nt->version; memo_v = v;
+  return v;
+}
+
 /* The leaf operands of the blockless step call er: a Range receiver's ends (else the receiver itself) and each
    argument, with the node each sits in. 0 for a shape that is not taken: a keyword, splat or block argument. */
 static int aseq_leaves(const NodeTable *nt, int er, int *leaf, int *in, int cap) {
@@ -15973,7 +15999,7 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
     int nl = vp_first_jump(nt, nt_ref(nt, blk, "body"), VJ_BREAK) < 0 ? aseq_leaves(nt, er, leaf, in, 8) : 0;
     /* (a program's step or % may run on the Range, by prepend too: built again, it would run twice) */
     Scope *sc = nl > 0 && !aseq_step_touched(c) && aseq_attached(nt, id) && !aseq_under_return(nt, id) &&
-                !aseq_self_may_rebind(c, id) ? comp_scope_of(c, id) : NULL;
+                !aseq_self_may_rebind(c, id) && !aseq_reflection_called(c) ? comp_scope_of(c, id) : NULL;
     if (sc) {
       int cbase = nt->count;
       for (int k = 0; k < nl; k++) {
