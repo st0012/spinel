@@ -3929,31 +3929,68 @@ static int walk_scope_singleton_class(Compiler *c, int id, WalkCtx *wp) {
   return 1;
 }
 
+/* May the program give a value its own method nm, or take Kernel's away: a def of nm, an alias or alias_method
+   to it, or nm written as a Symbol or a String anywhere (define_method(:class), undef_method :itself, send)? */
+static int header_str_is(const char *s, const char *nm) { return s && sp_streq(s, nm); }
+static int header_name_may_change(const NodeTable *nt, const char *nm) {
+  NT_FOREACH_KIND(nt, NK_DefNode, d) if (header_str_is(nt_str(nt, d, "name"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_SymbolNode, y) if (header_str_is(nt_str(nt, y, "value"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_StringNode, y)
+    if (header_str_is(nt_str(nt, y, "unescaped"), nm) || header_str_is(nt_str(nt, y, "content"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, al) {
+    int nn = nt_ref(nt, al, "new_name");
+    if (nn < 0 || !nt_str(nt, nn, "value") || sp_streq(nt_str(nt, nn, "value"), nm)) return 1;
+  }
+  return 0;
+}
+/* Is the constant write w a statement that surely runs once its body runs: one of the top level's statements, or of
+   a class or module body's (not under a condition, a block, a begin or a def)? */
+static int header_write_runs(Compiler *c, int w) {
+  const int *par = comp_parent_map(c);
+  int st = w >= 0 ? par[w] : -1, up = st >= 0 ? par[st] : -1;
+  if (st < 0 || nt_kind(c->nt, st) != NK_StatementsNode) return 0;
+  NodeKind uk = up >= 0 ? nt_kind(c->nt, up) : NK_NONE;
+  return uk == NK_ProgramNode || ((uk == NK_ClassNode || uk == NK_ModuleNode) && class_def_body(c->nt, up) == st);
+}
 /* The builtin class a constant's value v holds where resolve_alias_value does not name it, or NULL: a constant
-   that holds one through a chain (`P = Proc; Q = P`), `.class` of a literal (`[].class`, `-> {}.class`), and
-   `.itself` of one of those (`Proc.itself`). */
+   that holds one through a chain of writes that surely run (`P = Proc; Q = P`), `.class` of an Array, a Hash or a
+   lambda literal (`[].class`, `-> {}.class`), and `.itself` of one of those (`Hash.itself`), where the program
+   gives no value its own `class` or `itself`. */
 static const char *header_alias_class(Compiler *c, int v, int depth) {
   const NodeTable *nt = c->nt;
   NodeKind vk = v >= 0 ? nt_kind(nt, v) : NK_NONE;
   if (depth > 8) return NULL;
   if (nt_is_const_ref_kind(vk)) {
-    const char *k = const_key_at(c, v), *real = k ? resolve_class_alias_chain(c, k) : NULL;
-    return real && is_builtin_class_name(real) ? real : NULL;
+    const char *real = resolve_alias_value(c, v);
+    if (real) return is_builtin_class_name(real) ? real : NULL;
+    const char *k = const_key_at(c, v);
+    int w = k ? cw_first(c, k) : -1;
+    return w >= 0 && header_write_runs(c, w) ? header_alias_class(c, nt_ref(nt, w, "value"), depth + 1) : NULL;
   }
   if (vk != NK_CallNode || nt_ref(nt, v, "arguments") >= 0 || nt_ref(nt, v, "block") >= 0) return NULL;
   const char *nm = nt_str(nt, v, "name");
   int r = nt_paren_single(nt, nt_ref(nt, v, "receiver"));
-  if (!nm || r < 0) return NULL;
-  if (sp_streq(nm, "itself")) {
-    const char *real = resolve_alias_value(c, r);
-    return real && is_builtin_class_name(real) ? real : header_alias_class(c, r, depth + 1);
-  }
-  if (!sp_streq(nm, "class") || an_user_defines_method(c, "class")) return NULL;
+  if (!nm || r < 0 || !(sp_streq(nm, "itself") || sp_streq(nm, "class")) || header_name_may_change(nt, nm)) return NULL;
+  if (sp_streq(nm, "itself")) return header_alias_class(c, r, depth + 1);
   NodeKind rk = nt_kind(nt, r);
-  if (rk == NK_LambdaNode || is_proc_create(c, r)) return "Proc";
-  if (rk == NK_ArrayNode) return "Array";
-  if (rk == NK_HashNode) return "Hash";
-  return NULL;
+  return rk == NK_LambdaNode ? "Proc" : rk == NK_ArrayNode ? "Array" : rk == NK_HashNode ? "Hash" : NULL;
+}
+/* Does the class body of node id define initialize, which a builtin's reopening through a constant does not build
+   yet, or a method the program calls ahead of the header, which the load record would not place where the def
+   runs (`def go = proc { 7 }.call` ahead of `class Q; def call`)? */
+static int header_body_unplaced(const NodeTable *nt, int id) {
+  int b = class_def_body(nt, id), bn = 0;
+  const int *bb = b >= 0 && nt_kind(nt, b) == NK_StatementsNode ? nt_arr(nt, b, "body", &bn) : NULL;
+  for (int i = 0; i < bn; i++) {
+    if (nt_kind(nt, bb[i]) != NK_DefNode || nt_ref(nt, bb[i], "receiver") >= 0) continue;
+    const char *dn = nt_str(nt, bb[i], "name");
+    if (!dn || sp_streq(dn, "initialize")) return 1;
+    NT_FOREACH_KIND(nt, NK_CallNode, k) {
+      if (k >= id) break;
+      if (header_str_is(nt_str(nt, k, "name"), dn)) return 1;
+    }
+  }
+  return 0;
 }
 static int walk_scope_class_or_mod(Compiler *c, int id, NodeKind ty_k, WalkCtx *wp, int *child_class_out) {
   int class_id = wp->cls;
@@ -4019,7 +4056,13 @@ static int walk_scope_class_or_mod(Compiler *c, int id, NodeKind ty_k, WalkCtx *
     g_alias_header = 1;
     const char *real = resolve_alias_value(c, nt_ref(c->nt, alias, "value"));
     g_alias_header = 0;
-    if (!real) real = header_alias_class(c, nt_ref(c->nt, alias, "value"), 0);
+    /* (a header the old rule left as a new class: only where its write surely ran, with no superclass, whose
+       mismatch CRuby raises, and no initialize, which a builtin's reopening through a constant does not build yet;
+       in a module or class body only through a constant, as `[].class` there keeps the module's own constant) */
+    int av = nt_ref(c->nt, alias, "value");
+    if (!real && ty_k == NK_ClassNode && nt_ref(c->nt, id, "superclass") < 0 && header_write_runs(c, alias) &&
+        !header_body_unplaced(c->nt, id) && (cls_toplevel || nt_is_const_ref_kind(nt_kind(c->nt, av))))
+      real = header_alias_class(c, av, 0);
     if (real && ty_k == NK_ClassNode && cls_toplevel && is_builtin_module_const_name(real)) {
       /* (CRuby's TypeError where the header stands, with the line of the alias's write) */
       const char *fp = nt_file_path(c->nt, (int)nt_int(c->nt, alias, "node_file", 0));
@@ -4034,7 +4077,8 @@ static int walk_scope_class_or_mod(Compiler *c, int id, NodeKind ty_k, WalkCtx *
       char buf[256]; snprintf(buf, sizeof buf, "%s", real);  /* copy: set frees cname */
       nt_set_str((NodeTable *)c->nt, cp, "name", buf);
       /* (in a module or class body, `P = ::Proc; class P` reopens the top-level Proc, not a P::Proc of its own) */
-      if (!cls_toplevel && nt_kind(c->nt, cp) == NK_ConstantReadNode && is_builtin_class_name(buf)) {
+      if (!cls_toplevel && nt_kind(c->nt, cp) == NK_ConstantReadNode && is_builtin_class_name(buf) &&
+          nt_ref(c->nt, id, "superclass") < 0 && header_write_runs(c, alias)) {
         nt_node_set_type((NodeTable *)c->nt, cp, "ConstantPathNode");
         nt_node_set_ref((NodeTable *)c->nt, cp, "parent", -1);
         nt_node_set_int((NodeTable *)c->nt, cp, "alias_builtin_header", 1);
