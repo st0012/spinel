@@ -15809,6 +15809,55 @@ static int demr_rewrite_default_hash(Compiler *c, NodeTable *nt, int id,
   return 1;
 }
 
+/* Can the blockless step call `er` be run again after the walk of block blk and answer the same sequence: its receiver
+   and arguments are number literals, nil, Ranges of them, or locals that blk writes nowhere, and blk has no break
+   (whose value is the call's) and no call that reaches locals by name (eval, binding)? */
+static int aseq_operand_rebuilds(const NodeTable *nt, int v, int blk, int depth) {
+  if (v < 0 || depth > 8) return 0;
+  switch (nt_kind(nt, v)) {
+  case NK_IntegerNode: case NK_FloatNode: case NK_NilNode: return 1;
+  case NK_RangeNode:
+    return (nt_ref(nt, v, "left") < 0 || aseq_operand_rebuilds(nt, nt_ref(nt, v, "left"), blk, depth + 1)) &&
+           (nt_ref(nt, v, "right") < 0 || aseq_operand_rebuilds(nt, nt_ref(nt, v, "right"), blk, depth + 1));
+  case NK_ParenthesesNode: {
+    int b = nt_ref(nt, v, "body"), n = 0;
+    const int *st = b >= 0 && nt_kind(nt, b) == NK_StatementsNode ? nt_arr(nt, b, "body", &n) : NULL;
+    return n == 1 && aseq_operand_rebuilds(nt, st[0], blk, depth + 1);
+  }
+  case NK_LocalVariableReadNode: {
+    const char *nm = nt_str(nt, v, "name");
+    const int *par = nt_parents(nt);
+    if (!nm || !par) return 0;
+    for (int n = 0; n < nt->count; n++) {
+      NodeKind k = nt_kind(nt, n);
+      if (k != NK_LocalVariableWriteNode && k != NK_LocalVariableOperatorWriteNode && k != NK_LocalVariableOrWriteNode &&
+          k != NK_LocalVariableAndWriteNode && k != NK_LocalVariableTargetNode) continue;
+      if (!sp_streq(nt_str(nt, n, "name"), nm)) continue;
+      for (int a = n, d = 0; a >= 0 && d < 4096; a = par[a], d++) if (a == blk) return 0;
+    }
+    return 1;
+  }
+  default: return 0;
+  }
+}
+static int aseq_fold_rebuilds(const NodeTable *nt, int er, int blk) {
+  if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode) return 0;
+  const int *par = nt_parents(nt);
+  if (!par) return 0;
+  for (int n = 0; n < nt->count; n++) {
+    NodeKind k = nt_kind(nt, n);
+    const char *cn = k == NK_CallNode ? nt_str(nt, n, "name") : NULL;
+    if (k != NK_BreakNode && !(cn && (sp_streq(cn, "eval") || sp_streq(cn, "binding") || strstr(cn, "local_variable"))))
+      continue;
+    for (int a = n, d = 0; a >= 0 && d < 4096; a = par[a], d++) if (a == blk) return 0;
+  }
+  int argc = 0;
+  const int *argv = nt_call_args(nt, er, &argc);
+  if (!aseq_operand_rebuilds(nt, nt_ref(nt, er, "receiver"), blk, 0)) return 0;
+  for (int i = 0; i < argc; i++) if (!aseq_operand_rebuilds(nt, argv[i], blk, 0)) return 0;
+  return 1;
+}
+
 /* Phase 3: `recv.<m>(args).each { blk }` -> `recv.<m>(args) { blk }`. */
 static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy *rty, int *changed) {
   /* `recv.<m>(args).each { blk }` IS `recv.<m>(args) { blk }`: Enumerator#each
@@ -15852,6 +15901,19 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
   if (!wo_poly && !wo_enum && !ewi_obj && demr_recv_ty(c, rty) != TY_ENUMERATOR) return 0;
   const char *ern = wrn;
   if (!ern || sp_streq(ern, "lazy") || sp_streq(ern, "+")) return 0;   /* (nor does Enumerator#+ run a block) */
+  /* An Enumerator::ArithmeticSequence's each answers the sequence, where the step call with the block answers its
+     receiver. Where the value is read, the fold is kept only when the sequence can be built again after the walk
+     (aseq_fold_rebuilds): `(r.step(s) { }; r.step(s))`. Else the call stays the sequence's each. */
+  int aseq_again = 0;
+  if ((sp_streq(ern, "__aseq_step") || (sp_streq(ern, "step") && an_step_answers_aseq(c, er))) &&
+      !ct_value_discarded(nt, nt_parents(nt), id)) {
+    if (!aseq_fold_rebuilds(nt, er, nt_ref(nt, id, "block"))) return 0;
+    int cbase = nt->count;
+    aseq_again = nt_clone_subtree(nt, er);
+    if (aseq_again < 0) return 0;
+    comp_grow_node_arrays(c);
+    comp_stamp_new_scope(c, cbase, c->nscope[id]);
+  }
   /* (Enumerator.product answers nil with a block, and its product's each the product) */
   if (sp_streq(ern, "product") && nt_kind(nt, nt_ref(nt, er, "receiver")) == NK_ConstantReadNode) return 0;
   /* (slice_before(pat) and slice_after(pat) take a pattern or a
@@ -15909,6 +15971,21 @@ static int demr_rewrite_each_fuse(Compiler *c, NodeTable *nt, int id, DemrRecvTy
   }
   int ira = nt_ref(nt, er, "arguments");
   if (ira >= 0) nt_node_set_ref(nt, id, "arguments", ira);
+  if (aseq_again > 0) {
+    const int *par = nt_parents(nt);
+    int up = par ? par[id] : -1, base = nt->count;
+    int st = nt_new_node(nt, "StatementsNode"), pn = nt_new_node(nt, "ParenthesesNode");
+    if (up >= 0 && st >= 0 && pn >= 0) {
+      int body[2] = { id, aseq_again };
+      nt_node_set_arr(nt, st, "body", body, 2);
+      nt_node_set_ref(nt, pn, "body", st);
+      nt_node_set_int(nt, pn, "node_line", nt_int(nt, id, "node_line", 0));
+      nt_node_set_int(nt, pn, "node_file", nt_int(nt, id, "node_file", 0));
+      comp_grow_node_arrays(c);
+      comp_stamp_new_scope(c, base, c->nscope[id]);
+      an_replace_child(c, up, id, pn);
+    }
+  }
   *changed = 1;
   return 1;
 }
