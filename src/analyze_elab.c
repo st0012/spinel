@@ -33047,10 +33047,35 @@ static int lr_feat_has_kind(const NodeTable *nt, int node, NodeKind k) {
     if (lr_feat_has_kind(nt, ch, k)) return 1;
   return 0;
 }
+/* Is x a parameter of the hook def lr_fq_dn (any kind)? */
+static int lr_fq_is_param(const NodeTable *nt, const char *x) {
+  int ps = lr_fq_dn >= 0 ? nt_ref(nt, lr_fq_dn, "parameters") : -1;
+  if (ps < 0 || !x) return ps >= 0 ? 0 : 1;
+  static const char *const arrs[] = { "requireds", "optionals", "posts", "keywords" };
+  for (int a = 0; a < 4; a++) {
+    int n = 0;
+    const int *v = nt_arr(nt, ps, arrs[a], &n);
+    for (int i = 0; i < n; i++) if (lr_fq_name_is(nt, v[i], x)) return 1;
+  }
+  static const char *const refs[] = { "rest", "keyword_rest", "block" };
+  for (int r = 0; r < 3; r++) if (lr_fq_name_is(nt, nt_ref(nt, ps, refs[r]), x)) return 1;
+  return 0;
+}
 static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
   if (s < 0) return 1;
   NodeKind k = nt_kind(nt, s);
   if (nt_is_super_kind(k)) return lr_feat_super_plain(nt, s);
+  /* (a write of a literal, or of a local's value, to a local that is no parameter of the hook: `x = 1`. It runs no
+     code, and a super reads no such local as the hook's own: lr_feat_fwd_local_ok. Only where the hook's def is known,
+     lr_fq_dn) */
+  if (k == NK_LocalVariableWriteNode && lr_fq_dn >= 0 && !lr_fq_is_param(nt, nt_str(nt, s, "name"))) {
+    int v = nt_ref(nt, s, "value");
+    NodeKind vk = v >= 0 ? nt_kind(nt, v) : NK_NONE;
+    if (vk == NK_NilNode || vk == NK_TrueNode || vk == NK_FalseNode || vk == NK_SymbolNode || vk == NK_IntegerNode ||
+        vk == NK_FloatNode || vk == NK_RationalNode || vk == NK_ImaginaryNode || vk == NK_StringNode ||
+        vk == NK_LocalVariableReadNode) return 1;
+    return 0;
+  }
   if (k == NK_NilNode || k == NK_TrueNode || k == NK_FalseNode || k == NK_SelfNode || k == NK_SymbolNode ||
       k == NK_IntegerNode || k == NK_FloatNode || k == NK_RationalNode || k == NK_ImaginaryNode ||
       k == NK_StringNode || k == NK_LocalVariableReadNode) return 1;
