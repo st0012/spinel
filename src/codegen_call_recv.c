@@ -20305,6 +20305,14 @@ static SliceOperand hold_slice_operand(Compiler *c, int node, Buf *b) {
   return (SliceOperand){ t, handle, rooted };
 }
 
+/* Does a class of the program define its own class method `constants`? Then a boxed value that is a class goes to the
+   class method dispatch, whose default arm answers Module's list for the other classes. */
+static int poly_cls_constants_own(Compiler *c) {
+  int n = 0;
+  comp_cmethod_candidates(c, "constants", &n);
+  return n > 0;
+}
+
 /* Pre-face boxed receiver arms: reflection, Hash/String/Array slice, Integer
    Bignum surface, Range#overlap?, boxed to_a/to_ary/deconstruct, casecmp,
    upto, and 0-arg start_with?/end_with?. */
@@ -20380,7 +20388,7 @@ static int emit_poly_pre_face_call(Compiler *c, int id, const NodeTable *nt, con
          NoMethodError CRuby raises */
       if (nt_ref(nt, id, "block") < 0 &&
           (argc == 0 || (argc == 1 && (nt_kind(nt, argv[0]) == NK_TrueNode || nt_kind(nt, argv[0]) == NK_FalseNode))) &&
-          !user_defines_or_reads(c, "constants")) {
+          !user_defines_or_reads(c, "constants") && !poly_cls_constants_own(c)) {
         int tv = ++g_tmp, ta = ++g_tmp;
         TyKind ct = repr_of(c, id).as_ty;
         buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_expr(c, recv, b);

@@ -6287,6 +6287,10 @@ static int cls_value_row_default(Compiler *c, int id, int recv, const char *name
     snprintf(cv, sizeof cv, "_t%d", tk);
     Buf rel; memset(&rel, 0, sizeof rel);
     TyKind rk = class_relatives_text(c, name, cv, &rel);
+    if (rk == TY_UNKNOWN && sp_streq(name, "constants")) {
+      emit_class_value_constants(c, cv, 1, &rel);
+      rk = TY_POLY_ARRAY;
+    }
     if (rk != TY_UNKNOWN) {
       int ok = slot == TY_POLY || slot == rk;
       if (ok) {
@@ -7569,6 +7573,9 @@ static int emit_cls_value_const_defined(Compiler *c, int id, const NodeTable *nt
 static int emit_cls_value_constants_call(Compiler *c, int id, const NodeTable *nt, const char *name,
                                          int recv, int argc, const int *argv, Buf *b) {
   if (argc > 1 || class_recv_user_cmethod(c, id, recv, name) >= 0) return 0;
+  /* a class the run decides, where some class has its own constants: the class method dispatch, whose default arm
+     answers Module's list (cls_value_row_default) */
+  if (argc == 0 && !g_arm.builtin_arm && class_relatives_own(c, id, recv, name)) return 0;
   const char *rcn = nt_type(nt, recv) && nt_is_const_ref_kind(nt_kind(nt, recv)) ? key_name(c, recv) : NULL;
   int rci = rcn ? const_node_class_index(c, recv) : -1;
   int self_ci = -1;
@@ -8142,7 +8149,8 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     emit_builtin_class_value(c, "Class", b); buf_puts(b, "; })");
     return 1;
   }
-  int own_rel = argc == 0 && class_relatives_own(c, id, recv, name);
+  /* (in the builtin arm of a class-method dispatch, the program's class methods are out of reach) */
+  int own_rel = argc == 0 && !g_arm.builtin_arm && class_relatives_own(c, id, recv, name);
   if (argc == 0 && !own_rel && !sp_streq(name, "subclasses")) {
     char cv[24];
     snprintf(cv, sizeof cv, "_cl%d", _clt);

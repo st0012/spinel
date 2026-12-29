@@ -3332,10 +3332,11 @@ int class_recv_user_cmethod(Compiler *c, int call, int node, const char *name) {
 
 /* See the header. */
 int class_relatives_own(Compiler *c, int call, int node, const char *name) {
-  static const char *const names[] = { "superclass", "ancestors", "subclasses", "included_modules" };
+  static const char *const names[] = { "superclass", "ancestors", "subclasses", "included_modules", "constants" };
   int asked = 0, n = 0;
-  for (int i = 0; i < 4 && !asked; i++) asked = sp_streq(name, names[i]);
-  if (!asked || cplan_builtin_call(c, call)) return 0;
+  for (int i = 0; i < 5 && !asked; i++) asked = sp_streq(name, names[i]);
+  /* (deriving the builtin-only answer: the program's class methods are out of reach) */
+  if (!asked || cplan_builtin_call(c, call) || an_builtin_only_p()) return 0;
   if (class_recv_static_ci(c, node) >= 0) return class_recv_user_cmethod(c, call, node, name) >= 0;
   if (!class_recv_is_dynamic(c, node)) return 0;
   comp_cmethod_candidates(c, name, &n);
