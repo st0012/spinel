@@ -45673,6 +45673,7 @@ static void an_phase_class_structure(Compiler *c) {
   reject_dynamic_mixin_args(c);
   register_alias_methods(c, 1);   /* ...a module's, before the includes copy its methods */
   AN_STEP_V("register_includes", register_includes(c));
+  AN_STEP_V("expand_module_native_zsuper", expand_module_native_zsuper(c));
   register_include_attrs(c);
   AN_STEP_V("register_extends", register_extends(c));
   register_sg_civ_after_extends(c);

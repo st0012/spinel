@@ -12293,6 +12293,127 @@ static void object_reopen_root_parents(Compiler *c) {
   }
 }
 
+/* A bare `super` (node id, of method s) that reaches a native class's binding, written out: the method's positional
+   parameters as arguments, a rest as a splat (the emitters of the native constructor and binding take argument
+   nodes). A method with a keyword or block parameter keeps its bare super. */
+static void native_zsuper_write_out(Compiler *c, int id, Scope *s) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int pnd = s->def_node >= 0 ? nt_ref(nt, s->def_node, "parameters") : -1, nkw = 0;
+  if (pnd >= 0) (void)nt_arr(nt, pnd, "keywords", &nkw);
+  if (s->kwrest_idx >= 0 || nkw > 0 || s->blk_param || s->nparams > 64) return;
+  int ids[64], rd = -1;
+  for (int i = 0; i < s->nparams; i++) {
+    int rv = nt_new_node(nt, "LocalVariableReadNode");
+    nt_node_set_str(nt, rv, "name", s->pnames[i]);
+    nt_node_set_int(nt, rv, "depth", 0);
+    ids[i] = rv;
+    if (i == s->rest_idx) {
+      ids[i] = nt_new_node(nt, "SplatNode");
+      nt_node_set_ref(nt, ids[i], "expression", rv);
+      rd = rv;
+    }
+  }
+  int an = nt_new_node(nt, "ArgumentsNode");
+  comp_grow_node_arrays(c);
+  for (int i = 0; i < s->nparams; i++) c->nscope[ids[i]] = c->nscope[id];
+  if (rd >= 0) c->nscope[rd] = c->nscope[id];
+  c->nscope[an] = c->nscope[id];
+  nt_node_set_arr(nt, an, "arguments", ids, s->nparams);
+  nt_node_set_type(nt, id, "SuperNode");
+  nt_node_set_ref(nt, id, "arguments", an);
+}
+/* Does method s's body assign one of its parameters (a write, an op-write, a multiple assignment's target)? */
+static int zsuper_def_writes_param(Compiler *c, const Scope *s) {
+  const NodeTable *nt = c->nt;
+  int body = s->def_node >= 0 ? nt_ref(nt, s->def_node, "body") : -1;
+  if (body < 0) return 0;
+  int stack[4096], sp = 0;
+  stack[sp++] = body;
+  while (sp > 0) {
+    int n = stack[--sp];
+    if (n < 0) continue;
+    NodeKind k = nt_kind(nt, n);
+    if (k == NK_DefNode) continue;
+    if (nt_is_lvar_write_kind(k) || k == NK_LocalVariableTargetNode || k == NK_LocalVariableOperatorWriteNode ||
+        k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode) {
+      const char *nm = nt_str(nt, n, "name");
+      /* (a rest the body assigns has its reads and writes moved to a copy, rest_param_copy_name) */
+      char cp[160];
+      for (int i = 0; nm && i < s->nparams; i++) {
+        if (!s->pnames[i]) continue;
+        rest_param_copy_name(cp, sizeof cp, s->pnames[i]);
+        if (sp_streq(s->pnames[i], nm) || sp_streq(cp, nm)) return 1;
+      }
+    }
+    int ch;
+    for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); ) {
+      if (sp >= 4096) return 1;   /* (too big to walk: as if it did) */
+      stack[sp++] = ch;
+    }
+  }
+  return 0;
+}
+/* Is every class that includes module mod a direct subclass of a native class (nsub_root), whose binding of name
+   takes method s's parameters, is mod named only by `include` statements (no extend, prepend or other use as a value), and does no class prepend it? Then
+   a bare super in mod's method reaches that binding from each of them. */
+static int zsuper_module_native_only(Compiler *c, int id, int mod, const char *name, const Scope *s) {
+  /* (the module named only by its own header and by plain `include M` statements: an extend, a singleton class's
+     include or any other use of it as a value puts it where this does not look) */
+  const NodeTable *nt = c->nt;
+  const char *mn = c->classes[mod].name;
+  const char *leaf = mn ? strrchr(mn, ':') : NULL;
+  leaf = leaf ? leaf + 1 : mn;
+  if (!leaf) return 0;
+  const int *par = nt_parents_pin((NodeTable *)nt);
+  for (int n = 0; n < nt->count; n++) {
+    NodeKind k = nt_kind(nt, n);
+    if ((k != NK_ConstantReadNode && k != NK_ConstantPathNode) || !nt_str(nt, n, "name") || !sp_streq(nt_str(nt, n, "name"), leaf))
+      continue;
+    int p = par[n];
+    if (p >= 0 && nt_kind(nt, p) == NK_ModuleNode && nt_ref(nt, p, "constant_path") == n) continue;
+    int call = p >= 0 && nt_kind(nt, p) == NK_ArgumentsNode ? par[p] : -1;
+    if (call < 0 || nt_kind(nt, call) != NK_CallNode || nt_ref(nt, call, "receiver") >= 0 || !nt_str(nt, call, "name") ||
+        !sp_streq(nt_str(nt, call, "name"), "include"))
+      return 0;
+  }
+  int any = 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    const ClassInfo *ki = &c->classes[k];
+    for (int j = 0; j < ki->nprepended_mods; j++) if (ki->prepended_mods[j] == mod) return 0;
+    int inc = 0;
+    for (int j = 0; j < ki->nincluded_mods && !inc; j++) inc = ki->included_mods[j] == mod;
+    if (!inc) continue;
+    if (comp_class_is_module(c, ki) || ki->nsub_root <= 0) return 0;
+    /* (the native class itself is the includer's superclass, so no program class stands between, and its binding
+       takes the method's parameters: else the write-out would skip an ArgumentError) */
+    int root = ki->nsub_root - 1;
+    if (ki->parent != root) return 0;
+    int nm = s->rest_idx < 0 ? comp_native_method_find(c, root, name, s->nparams, 0) : 0;
+    if (nm < 0 || (s->rest_idx < 0 && !native_takes(&c->native_methods[nm], s->nparams))) return 0;
+    any = 1;
+  }
+  return any;
+}
+/* The same for a bare `super` in a module's instance method, once the includes are registered
+   (zsuper_module_native_only): `module Loud; def write(x) = super; end` in a StringIO subclass, whose super is
+   StringIO#write. */
+void expand_module_native_zsuper(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int n0 = nt->count;
+  for (int id = 0; id < n0; id++) {
+    if (nt_kind(nt, id) != NK_ForwardingSuperNode || nt_ref(nt, id, "block") >= 0) continue;
+    Scope *s = comp_scope_of(c, id);
+    if (!s || s->class_id < 0 || !s->name || s->is_cmethod) continue;
+    /* (the module's def, and the copy of it that the include made into a class (origin_module_ci), which
+       resolve_parents did not see: by the module's rule, under the def's own name, as a copy's may be spelled apart) */
+    int mod = comp_class_is_module(c, &c->classes[s->class_id]) ? s->class_id : s->origin_module_ci - 1;
+    const char *dn = s->def_node >= 0 ? nt_str(nt, s->def_node, "name") : NULL;
+    /* (and a method that does not assign a parameter, whose value the bare super passes: `r = nil; super`) */
+    if (mod >= 0 && mod < c->nclasses && dn && comp_class_is_module(c, &c->classes[mod]) && !zsuper_def_writes_param(c, s) &&
+        zsuper_module_native_only(c, id, mod, dn, s))
+      native_zsuper_write_out(c, id, s);
+  }
+}
 void resolve_parents(Compiler *c) {
   check_class_redeclarations(c);
   check_blk_param_writes(c);
@@ -12377,29 +12498,7 @@ void resolve_parents(Compiler *c) {
       if (!s || s->class_id < 0 || !s->name || s->is_cmethod || c->classes[s->class_id].nsub_root <= 0) continue;
       int par = c->classes[s->class_id].parent;
       if (par >= 0 && call_target(c, id, par, s->name, CT_METHODS | CT_REACH, NULL) >= 0) continue;
-      int pnd = s->def_node >= 0 ? nt_ref(ntw, s->def_node, "parameters") : -1, nkw = 0;
-      if (pnd >= 0) (void)nt_arr(ntw, pnd, "keywords", &nkw);
-      if (s->kwrest_idx >= 0 || nkw > 0 || s->blk_param || s->nparams > 64) continue;
-      int ids[64], rd = -1;
-      for (int i = 0; i < s->nparams; i++) {
-        int rv = nt_new_node(ntw, "LocalVariableReadNode");
-        nt_node_set_str(ntw, rv, "name", s->pnames[i]);
-        nt_node_set_int(ntw, rv, "depth", 0);
-        ids[i] = rv;
-        if (i == s->rest_idx) {
-          ids[i] = nt_new_node(ntw, "SplatNode");
-          nt_node_set_ref(ntw, ids[i], "expression", rv);
-          rd = rv;
-        }
-      }
-      int an = nt_new_node(ntw, "ArgumentsNode");
-      comp_grow_node_arrays(c);
-      for (int i = 0; i < s->nparams; i++) c->nscope[ids[i]] = c->nscope[id];
-      if (rd >= 0) c->nscope[rd] = c->nscope[id];
-      c->nscope[an] = c->nscope[id];
-      nt_node_set_arr(ntw, an, "arguments", ids, s->nparams);
-      nt_node_set_type(ntw, id, "SuperNode");
-      nt_node_set_ref(ntw, id, "arguments", an);
+      native_zsuper_write_out(c, id, s);
     }
   }
   /* A `class << self; attr_accessor :x` is a method of the singleton class,
