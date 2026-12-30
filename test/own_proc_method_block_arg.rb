@@ -17,3 +17,12 @@ p [1, 2].map(&none).class
 p [].each(&none)
 p [3, 1].sort(&none)
 p $runs
+
+# A class builder's block is the class body, whatever `proc` the program has.
+module Unused
+  def proc(&b) = nil
+end
+K = Class.new(&proc { def hi = :hi })
+p K.new.hi
+S = Struct.new(:a, &proc { def dbl = a * 2 })
+p S.new(4).dbl
