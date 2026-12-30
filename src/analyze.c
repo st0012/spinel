@@ -4314,6 +4314,54 @@ static int dyn_path_hold_root(Compiler *c, int id, const unsigned char *keep, in
   for (int t = 0; t < ntodo; t++) if (todo[t] == top) todo[t] = in;
   return top == id ? in : id;
 }
+/* May `v::Foo`, where one class of the program has the leaf Foo, take the
+   run-time lookup that two holders get? Only for a plain read whose root
+   is a value other than self (a local, a call's answer) and that the
+   lookup can hold: not a class header, superclass or write target, not
+   under defined?, not through `singleton_class`, and not in a program
+   with its own `>=` (the lookup asks the holder). Other shapes keep the
+   leaf's class, as before. */
+static int dyn_single_holder_path(Compiler *c, int id, const unsigned char *keep, int n0) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  const int *par = nt_parents(nt);
+  int top = id, below = id;
+  while (par[top] >= 0 && nt_kind(nt, par[top]) == NK_ConstantPathNode && nt_ref(nt, par[top], "parent") == top) top = par[top];
+  if (top < n0 && keep[top]) return 0;
+  if (id < n0 && keep[id]) return 0;
+  /* (a middle name the run-time lookup cannot place, `m::Mid::Foo` with Mid in two scopes) */
+  int pa = nt_ref(nt, id, "parent");
+  if (pa >= 0 && nt_kind(nt, pa) == NK_ConstantPathNode && dyn_path_value_root(c, pa) < 0) return 0;
+  while (nt_kind(nt, nt_ref(nt, below, "parent")) == NK_ConstantPathNode) below = nt_ref(nt, below, "parent");
+  int root = nt_ref(nt, below, "parent");
+  if (root < 0) return 0;
+  NodeKind rk = nt_kind(nt, root);
+  if (rk == NK_SelfNode || rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) return 0;
+  if (rk == NK_CallNode) {
+    const char *cn = nt_str(nt, root, "name");
+    if (cn && (sp_streq(cn, "singleton_class") || sp_streq(cn, "class"))) {
+      int rr = nt_ref(nt, root, "receiver");
+      if (sp_streq(cn, "singleton_class") || rr < 0 || nt_kind(nt, rr) == NK_SelfNode) return 0;
+    }
+  }
+  for (int p = par[top]; p >= 0; p = par[p]) {
+    NodeKind k = nt_kind(nt, p);
+    if (k == NK_DefinedNode) return 0;
+    if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode || k == NK_DefNode) break;
+  }
+  int pp = par[top];
+  if (pp < 0) return 0;
+  /* (asked once per pass) */
+  static const NodeTable *ge_nt = NULL;
+  static int ge_n0 = -1, ge_own = 0;
+  if (ge_nt != nt || ge_n0 != n0) {
+    ge_nt = nt; ge_n0 = n0; ge_own = 0;
+    NT_FOREACH_KIND(nt, NK_DefNode, d) {
+      const char *dn = nt_str(nt, d, "name");
+      if (dn && sp_streq(dn, ">=")) { ge_own = 1; break; }
+    }
+  }
+  return !ge_own;
+}
 static void desugar_dyn_parent_class_leaf(Compiler *c) {
   unsigned long long work = nt_work_now();   /* (spinel-work's step, make scale-test) */
   NodeTable *nt = (NodeTable *)c->nt;
@@ -4349,7 +4397,8 @@ static void desugar_dyn_parent_class_leaf(Compiler *c) {
     if (pk == NK_ConstantPathNode && !dyn_path_value_root(c, par)) continue;
     const char *nm = nt_str(nt, id, "name");
     int nested = 0;
-    if (!nm || class_leaf_count(c, nm, &nested) < 1 || !nested) continue;
+    int cnt = nm ? class_leaf_count(c, nm, &nested) : 0;
+    if (cnt < 1 || !nested || (cnt == 1 && !dyn_single_holder_path(c, id, keep, n0))) continue;
     todo[ntodo++] = id;
   }
   DynAnc danc = {0};   /* (every class's ancestors, built at the first path) */
