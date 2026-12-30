@@ -8369,166 +8369,32 @@ static NtWalkAction array_alias_cb(const NodeTable *nt, int id, int depth, void 
   return NT_WALK_CONTINUE;
 }
 
-/* Does the value at node v, the Array a parameter holds, end where it outlives the call or is changed there?
-   Climbed through the shapes whose value it can be (if, case, ||, begin, parentheses) and the calls that
-   answer their receiver (`itself`, `tap`, `to_a`, `each { }`): the value of a global, instance or class variable or constant
-   write; an element store into a container (`h[k] = v`, `x << v`, `push`, `insert`, `store`) or a slot
-   (`instance_variable_set`); an argument of a program class's `new`, which may keep it; or an element of an
-   Array or Hash literal that one of these takes, or whose element read is changed (`{k: v}[:k] << x`). A
-   write to a local hands the question to that local (array_local_kept). A builtin's or the program's other
-   method that takes it as an argument, a splat (`push(*v)`, its elements) and the method's answer are not
-   asked here (param_answered, the hand-on walk). */
-static int array_local_kept(Compiler *c, int mi, const char *name, int depth);
+/* Where the Array a parameter holds can go, for the question "does the method keep it where it outlives the
+   call?". A value is asked at a level: 0 for the Array itself, 1 for a value that holds it (an element of an
+   Array literal, a Hash value or key, a local container `t = [a]`), 2 for one that holds such a value. A
+   local is asked at the level of the value written to it. A value ends kept when it is (at any level):
+   - the value of a global, instance or class variable or constant write, or of a multiple write to a slot;
+   - stored into a container that is not a local of the method (`h[k] = v`, `x << v`, `push`, `insert`,
+     `store`, `instance_variable_set`), or into one that is and that lets the value out in turn;
+   - an argument of a program method, or of a program class's `new`, whose parameter keeps it (asked the
+     same way, a *rest one level up); a literal, keyword or splat argument of one may be kept by any;
+   - the answer of the method the copy is made for, at a call whose value is used (level 1 and up), or of a
+     program method whose call site keeps it;
+   - the value of a block or lambda, or of `break` or `next`, that is used;
+   - at level 1 and up, an argument of a builtin's method that is not a plain query (`$g.concat(t)`), or the
+     receiver of a program method.
+   Calls hand the value on: one that answers its receiver at the same level, an element read one level down,
+   a block's parameters one level down (`then`, `tap`: the same level), a builtin's other call at both. At
+   level 0 the Array's own elements are Strings, Integers or Floats, which are not asked; a mutator of it
+   counts too (it changes the copy). */
+static int array_local_kept_lv(Compiler *c, int mi, const char *name, int lv, int depth);
+static inline const char *sym_node_name(const NodeTable *nt, int n) {
+  if (n < 0 || nt_kind(nt, n) != NK_SymbolNode) return NULL;
+  return nt_str(nt, n, "value") ? nt_str(nt, n, "value") : nt_str(nt, n, "unescaped");
+}
 static int scope_mutates_array_local(Compiler *c, int mi, const char *name, int depth);
 static int array_value_changed(Compiler *c, int v);
-static int array_container_escapes(Compiler *c, int mi, const char *name, int depth);
 static inline const char *name_of_read(const NodeTable *nt, int v) { return nt_kind(nt, v) == NK_LocalVariableReadNode && nt_str(nt, v, "name") ? nt_str(nt, v, "name") : ""; }
-static int array_value_kept(Compiler *c, int mi, int v, int depth) {
-  static const char *const STORES[] = { "[]=", "<<", "push", "append", "unshift", "prepend", "insert", "store",
-    "add", "add?", "instance_variable_set", "class_variable_set", "const_set", NULL };
-  static const char *const ELEM_READS[] = { "[]", "fetch", "first", "last", "dig", "values", "to_a", "at", NULL };
-  const NodeTable *nt = c->nt;
-  const int *par = comp_parent_map(c);
-  if (depth > 6) return 1;
-  VpUp up;
-  if (vp_climb(nt, par, v, VPS_ALL | VP_BEGIN_BOTH, &up) != VPU_ENDED || up.parent < 0) return 0;
-  int ch = up.node, p = up.parent;
-  NodeKind pk = nt_kind(nt, p);
-  switch (pk) {
-  case NK_GlobalVariableWriteNode: case NK_GlobalVariableOrWriteNode: case NK_GlobalVariableAndWriteNode:
-  case NK_InstanceVariableWriteNode: case NK_InstanceVariableOrWriteNode: case NK_InstanceVariableAndWriteNode:
-  case NK_ClassVariableWriteNode: case NK_ClassVariableOrWriteNode: case NK_ClassVariableAndWriteNode:
-  case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantPathWriteNode:
-    return nt_ref(nt, p, "value") == ch;
-  case NK_LocalVariableWriteNode: case NK_LocalVariableOrWriteNode: case NK_LocalVariableAndWriteNode: {
-    const char *wn = nt_str(nt, p, "name");
-    return nt_ref(nt, p, "value") == ch && wn && !sp_streq(wn, name_of_read(nt, v)) && array_local_kept(c, mi, wn, depth + 1);
-  }
-  case NK_ArrayNode: case NK_HashNode: case NK_KeywordHashNode:
-    return array_value_kept(c, mi, p, depth + 1);
-  case NK_MultiWriteNode:   /* (`$k, _ = v, 1`: a target may be any slot) */
-    return nt_ref(nt, p, "value") == ch;
-  case NK_AssocNode: {
-    int h = par[p];
-    return nt_ref(nt, p, "value") == ch && h >= 0 && nt_kind(nt, h) == NK_HashNode && array_value_kept(c, mi, h, depth + 1);
-  }
-  case NK_ArgumentsNode: {
-    int call = par[p];
-    const char *cn = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
-    if (!cn) return 0;
-    int r = nt_ref(nt, call, "receiver");
-    if (sp_streq(cn, "new")) {
-      int ci = r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode ? const_node_class_index(c, r) : -1;
-      if (ci < 0) return 0;
-      /* (a program class's initialize, asked of the parameter that takes it, as a method's is) */
-      int im = cplan_hook_target(c, call, ci, "initialize", NULL);
-      if (im < 0 || nt_kind(nt, ch) != NK_LocalVariableReadNode) return 1;
-      int an = 0, k = -1;
-      const int *av = nt_arr(nt, p, "arguments", &an);
-      for (int q = 0; q < an; q++) if (av[q] == ch) k = q;
-      if (k < 0 || k >= c->scopes[im].nparams || !c->scopes[im].pnames[k]) return 1;
-      return array_local_kept(c, im, c->scopes[im].pnames[k], depth + 1) ||
-             scope_mutates_array_local(c, im, c->scopes[im].pnames[k], depth + 1);
-    }
-    /* (a call the plan sends to a program method: the parameter that takes it is asked in turn, kept or
-       changed there; a literal that holds it, a keyword or a splat may be kept by any. A bare or self call
-       with the parameter itself the hand-on walk follows. A boxed receiver may reach a program method of
-       the name the plan cannot name.) */
-    int tmi = cplan_user(c, call).mi;
-    if (tmi >= 0) {
-      if (nt_kind(nt, ch) != NK_LocalVariableReadNode && nt_kind(nt, ch) != NK_ParenthesesNode) return 1;
-      int an = 0, k = -1;
-      const int *av = nt_arr(nt, p, "arguments", &an);
-      for (int q = 0; q < an; q++) if (av[q] == ch) k = q;
-      if (k < 0 || k >= c->scopes[tmi].nparams || !c->scopes[tmi].pnames[k]) return 1;
-      return array_local_kept(c, tmi, c->scopes[tmi].pnames[k], depth + 1) ||
-             scope_mutates_array_local(c, tmi, c->scopes[tmi].pnames[k], depth + 1);
-    }
-    if (r >= 0 && repr_of(c, r).kind == RK_BOXED && an_user_defines_method(c, cn)) return 1;
-    if (!str_in(cn, STORES)) return 0;
-    /* (a store into a local of the method's own, `t = []; t << v`, keeps it only as far as that container goes) */
-    const char *rn = r >= 0 && nt_kind(nt, r) == NK_LocalVariableReadNode ? nt_str(nt, r, "name") : NULL;
-    LocalVar *rl = rn ? scope_local(&c->scopes[mi], rn) : NULL;
-    if (rl && !rl->is_param && !rl->is_block_param && !sp_streq(rn, name_of_read(nt, v)))
-      return array_container_escapes(c, mi, rn, depth + 1);
-    return 1;
-  }
-  case NK_CallNode: {
-    if (nt_ref(nt, p, "receiver") != ch) return 0;
-    const char *cn = nt_str(nt, p, "name");
-    if (!cn) return 0;
-    /* (a program method on a literal that holds it may keep it) */
-    if (cplan_user(c, p).mi >= 0)
-      return nt_kind(nt, ch) == NK_ArrayNode || nt_kind(nt, ch) == NK_HashNode;
-    NodeKind ck = nt_kind(nt, ch);
-    /* (a literal that holds it, walked with a block, hands it to the block: `[v].each { |y| $k = y }`; a
-       Symbol's block, `&:size`, only calls a builtin's method of it) */
-    int pb = nt_ref(nt, p, "block");
-    if ((ck == NK_ArrayNode || ck == NK_HashNode) && pb >= 0) {
-      /* (each plain parameter of a literal block is asked as the local it is; any other block may keep it) */
-      if (nt_kind(nt, pb) != NK_BlockNode) return 1;
-      int bp = nt_ref(nt, pb, "parameters");
-      int pp = bp >= 0 && nt_kind(nt, bp) == NK_BlockParametersNode ? nt_ref(nt, bp, "parameters") : -1;
-      if (bp >= 0 && pp < 0) return 1;
-      if (pp < 0) return 0;
-      int nr = 0, no = 0;
-      const int *rq = nt_arr(nt, pp, "requireds", &nr);
-      nt_arr(nt, pp, "optionals", &no);
-      if (no || nt_ref(nt, pp, "rest") >= 0 || nt_ref(nt, pp, "keyword_rest") >= 0 || nt_ref(nt, pp, "block") >= 0) return 1;
-      for (int q = 0; q < nr; q++) {
-        const char *pn = nt_kind(nt, rq[q]) == NK_RequiredParameterNode ? nt_str(nt, rq[q], "name") : NULL;
-        if (!pn || array_local_kept(c, mi, pn, depth + 1)) return 1;
-      }
-      return 0;
-    }
-    /* (an element read off a literal that holds it answers it again; a receiver-answering call too) */
-    if ((ck == NK_ArrayNode || ck == NK_HashNode) && str_in(cn, ELEM_READS))
-      return array_mutator_name(cn) || array_value_kept(c, mi, p, depth + 1) || array_value_changed(c, p);
-    if (ck != NK_ArrayNode && ck != NK_HashNode && (array_answers_receiver_name(cn) || sp_streq(cn, "freeze")))
-      return array_value_kept(c, mi, p, depth + 1);
-    return 0;
-  }
-  default:
-    return 0;
-  }
-}
-/* Does local container `name` of scope mi, which holds the Array, let it out: is a read of it the method's
-   answer or a jump's value, kept (array_value_kept), walked with a block, or read for an element that is then
-   kept or changed? */
-static int array_container_escapes(Compiler *c, int mi, const char *name, int depth) {
-  static const char *const ELEM_READS[] = { "[]", "fetch", "first", "last", "dig", "values", "to_a", "at", "sample",
-    "min", "max", "find", "detect", NULL };
-  const NodeTable *nt = c->nt;
-  int root = c->scopes[mi].body;
-  if (root < 0 || depth > 6) return 1;
-  const int *par = comp_parent_map(c);
-  int n = 0, hit = 0;
-  int *ids = nt_subtree_ids((NodeTable *)nt, &root, 1, &n);
-  for (int i = 0; i < n && !hit; i++) {
-    int id = ids[i];
-    if (nt_kind(nt, id) != NK_LocalVariableReadNode || !nt_str(nt, id, "name") || !sp_streq(nt_str(nt, id, "name"), name)) continue;
-    VpUp up;
-    VpUpKind k = vp_climb(nt, par, id, VPS_ALL | VP_BEGIN_BOTH, &up);
-    if (k == VPU_DROPPED) continue;
-    if (k != VPU_ENDED || up.parent < 0) { hit = 1; break; }
-    int q = up.parent;
-    if (nt_kind(nt, q) == NK_CallNode && nt_ref(nt, q, "receiver") == up.node) {
-      const char *qn = nt_str(nt, q, "name");
-      if (nt_ref(nt, q, "block") >= 0) { hit = 1; break; }
-      if (qn && str_in(qn, ELEM_READS)) { hit = array_value_kept(c, mi, q, depth + 1) || array_value_changed(c, q); continue; }
-      if (qn && cplan_user(c, q).mi >= 0) { hit = 1; break; }
-      /* (a store into it that answers it, `t << v` as a statement, lets nothing out) */
-      if (qn && array_answers_receiver_name(qn)) {
-        VpUp u2;
-        if (vp_climb(nt, par, q, VPS_ALL | VP_BEGIN_BOTH, &u2) != VPU_DROPPED) { hit = 1; break; }
-      }
-      continue;
-    }
-    hit = array_value_kept(c, mi, id, depth + 1) || (nt_kind(nt, q) == NK_DefNode);
-  }
-  free(ids);
-  return hit;
-}
 /* Is the value at node v changed in place where it ends: the receiver of an Array mutator? */
 static int array_value_changed(Compiler *c, int v) {
   const NodeTable *nt = c->nt;
@@ -8541,7 +8407,53 @@ static int array_value_changed(Compiler *c, int v) {
    `a = ["n"]`), the last statement of the body before the read's own to write the name, with no write of it
    nested in those statements nor in the read's own before it? It then holds that new Array, not the
    parameter's. */
-static int read_after_fresh_rebind(Compiler *c, int mi, int rd, const char *name) {
+/* Is the value v, which a body statement writes to local `name` (that holds the Array), a value that is not
+   that Array nor holds it: a literal, nil, or a builtin's call that makes a new value, `a.join(",")`,
+   `a.map(&:upcase)`, `[*a]`? Each local read in it must be `name` itself, as such a call's receiver or an
+   operator's operand, or splatted into an Array literal. A call that may answer its receiver, an element, an
+   argument or what a block answers, and any program method, may answer the Array. */
+static int rebind_value_new(Compiler *c, int v, const char *name, int lv) {
+  static const char *const SAME[] = { "freeze", "itself", "then", "yield_self", "tap", "instance_variable_get", "send",
+    "__send__", "public_send", "method", "public_method", "inject", "reduce", "each_with_object", "dig", "fetch",
+    "[]", "first", "last", "at", "sample", "min", "max", "find", "detect", "min_by", "max_by", "sum", "slice", "to_a",
+    "to_ary", "entries", "values_at", "cycle", "lazy", "each_entry", "dup", "clone", NULL };
+  static const char *const OPS[] = { "+", "-", "|", "&", "*", "==", "!=", "<=>", "eql?", "equal?", "include?", NULL };
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  int m = 0, ok = 1;
+  int *sub = nt_subtree_ids((NodeTable *)nt, &v, 1, &m);
+  for (int j = 0; j < m && ok; j++) {
+    int id = sub[j];
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_CallNode) {
+      const char *cn = nt_str(nt, id, "name");
+      if (!cn || cplan_user(c, id).mi >= 0 || an_user_defines_method(c, cn)) ok = 0;
+      continue;
+    }
+    if (k == NK_ItLocalVariableReadNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_YieldNode ||
+        k == NK_SuperNode || k == NK_ForwardingSuperNode)
+      { ok = 0; continue; }
+    if (k != NK_LocalVariableReadNode) continue;
+    if (lv > 0 || !nt_str(nt, id, "name") || !sp_streq(nt_str(nt, id, "name"), name)) { ok = 0; continue; }
+    int q = par[id];
+    if (q >= 0 && nt_kind(nt, q) == NK_SplatNode && par[q] >= 0 && nt_kind(nt, par[q]) == NK_ArrayNode) continue;
+    if (q >= 0 && nt_kind(nt, q) == NK_CallNode && nt_ref(nt, q, "receiver") == id) {
+      const char *cn = nt_str(nt, q, "name");
+      if (!cn || str_in(cn, SAME) || array_answers_receiver_name(cn)) ok = 0;
+      continue;
+    }
+    if (q >= 0 && nt_kind(nt, q) == NK_ArgumentsNode && par[q] >= 0 && nt_kind(nt, par[q]) == NK_CallNode) {
+      const char *cn = nt_str(nt, par[q], "name");
+      if (!cn || !str_in(cn, OPS) || nt_ref(nt, par[q], "receiver") < 0) ok = 0;
+      continue;
+    }
+    ok = 0;
+  }
+  free(sub);
+  /* (the value itself a read, `a = (b)`, or a literal that holds a read, `[a]`, fails above) */
+  return ok;
+}
+static int read_after_fresh_rebind(Compiler *c, int mi, int rd, const char *name, int lv) {
   const NodeTable *nt = c->nt;
   const int *par = comp_parent_map(c);
   int body = c->scopes[mi].body;
@@ -8556,10 +8468,17 @@ static int read_after_fresh_rebind(Compiler *c, int mi, int rd, const char *name
   for (int i = 0; i < n; i++) if (st[i] == top) at = i;
   for (int i = at - 1; i >= 0; i--) {
     NodeKind k = nt_kind(nt, st[i]);
-    const char *wn = k == NK_LocalVariableWriteNode ? nt_str(nt, st[i], "name") : NULL;
+    const char *wn = k == NK_LocalVariableWriteNode || k == NK_LocalVariableOperatorWriteNode ? nt_str(nt, st[i], "name") : NULL;
     if (wn && sp_streq(wn, name)) {
       int v = nt_ref(nt, st[i], "value");
-      return v >= 0 && is_fresh_array(c, v);
+      if (v < 0) return 0;
+      if (k == NK_LocalVariableOperatorWriteNode) {
+        const char *op = nt_str(nt, st[i], "binary_operator");
+        if (!op || !(sp_streq(op, "+") || sp_streq(op, "-") || sp_streq(op, "|") || sp_streq(op, "&") || sp_streq(op, "*")) ||
+            an_user_defines_method(c, op))
+          return 0;
+      }
+      return (lv == 0 && is_fresh_array(c, v)) || rebind_value_new(c, v, name, lv);
     }
     /* (a nested write, or any other statement that writes the name, leaves the read's value open) */
     int m = 0, open = 0;
@@ -8575,12 +8494,331 @@ static int read_after_fresh_rebind(Compiler *c, int mi, int rd, const char *name
   }
   return 0;
 }
-/* Is a read of local `name` in scope mi's own body (not a def, class or module in it) kept where it outlives
-   the call (array_value_kept)? A later write through the slot then changes whatever Array the parameter holds. */
-static int array_local_kept(Compiler *c, int mi, const char *name, int depth) {
+/* The program methods being asked and the call each was reached by, innermost last: a method's answer goes
+   to that call, in the scope that made it (cmi). The first is the method the copy is made for (cmi -1: the
+   call is where the copy is made); call -2 for a program class's initialize, whose answer `new` drops. */
+static struct { int mi, call, cmi; } g_kept_frames[32];
+static int g_kept_nframes = 0;
+static int array_value_kept_lv(Compiler *c, int mi, int v, int lv, int depth);
+static int kept_frame_push(int mi, int call, int cmi) {
+  if (g_kept_nframes >= 32) return 0;
+  g_kept_frames[g_kept_nframes].mi = mi; g_kept_frames[g_kept_nframes].call = call; g_kept_frames[g_kept_nframes].cmi = cmi;
+  g_kept_nframes++;
+  return 1;
+}
+/* Is the answer of method mi, a value at level lv, kept where its call takes it? */
+static int array_answer_kept(Compiler *c, int mi, int lv, int depth) {
+  for (int q = g_kept_nframes - 1; q >= 0; q--) {
+    if (g_kept_frames[q].mi != mi) continue;
+    int call = g_kept_frames[q].call, cmi = g_kept_frames[q].cmi;
+    if (call == -2) return 0;
+    /* (the copy's own method: its plain answer of the parameter is param_answered's) */
+    if (cmi < 0) return lv > 0 && (call < 0 || !vp_dropped(c->nt, comp_parent_map(c), call));
+    if (call < 0) return 1;
+    return array_value_kept_lv(c, cmi, call, lv, depth + 1);
+  }
+  return 1;
+}
+/* Does a block that a call gives the value, at level lv, keep or change it: is a read of a block parameter
+   kept (array_local_kept_lv), or changed in place at level 0? `&:size` calls a builtin's method, unless the
+   program defines one of the name. Any other block or parameter shape may keep it. */
+static int block_keeps_elems(Compiler *c, int mi, int blk, int lv, int depth) {
+  const NodeTable *nt = c->nt;
+  if (blk < 0 || lv < 0) return 0;
+  if (nt_kind(nt, blk) == NK_BlockArgumentNode) {
+    int e = nt_ref(nt, blk, "expression");
+    const char *sym = sym_node_name(nt, e);
+    return !sym || an_user_defines_method(c, sym);
+  }
+  if (nt_kind(nt, blk) != NK_BlockNode) return 1;
+  int bp = nt_ref(nt, blk, "parameters");
+  if (bp < 0) return 0;
+  const char *names[16];
+  int nn = 0;
+  if (nt_kind(nt, bp) == NK_ItParametersNode) {
+    int body = nt_ref(nt, blk, "body"), m = 0, hit = 0;
+    if (body < 0) return 0;
+    int *sub = nt_subtree_ids((NodeTable *)nt, &body, 1, &m);
+    for (int j = 0; j < m && !hit; j++)
+      if (nt_kind(nt, sub[j]) == NK_ItLocalVariableReadNode)
+        hit = array_value_kept_lv(c, mi, sub[j], lv, depth + 1) || (lv == 0 && array_value_changed(c, sub[j]));
+    free(sub);
+    return hit;
+  }
+  if (nt_kind(nt, bp) == NK_NumberedParametersNode) {
+    for (int i = 0; i < 9 && nn < 16; i++) {
+      const char *pn = block_param_name(c, blk, i);
+      if (!pn) break;
+      names[nn++] = pn;
+    }
+  } else {
+    if (nt_kind(nt, bp) != NK_BlockParametersNode) return 1;
+    int pp = nt_ref(nt, bp, "parameters");
+    if (pp < 0) return 0;
+    int nr = 0, no = 0, npo = 0, nk = 0;
+    const int *rq = nt_arr(nt, pp, "requireds", &nr);
+    nt_arr(nt, pp, "optionals", &no);
+    nt_arr(nt, pp, "posts", &npo);
+    nt_arr(nt, pp, "keywords", &nk);
+    if (no || npo || nk || nt_ref(nt, pp, "rest") >= 0 || nt_ref(nt, pp, "keyword_rest") >= 0 || nt_ref(nt, pp, "block") >= 0) return 1;
+    for (int q = 0; q < nr; q++) {
+      if (nt_kind(nt, rq[q]) == NK_RequiredParameterNode && nt_str(nt, rq[q], "name")) {
+        if (nn >= 16) return 1;
+        names[nn++] = nt_str(nt, rq[q], "name");
+        continue;
+      }
+      /* (a destructuring `|(x, n)|` takes the parts of a value one level down) */
+      if (nt_kind(nt, rq[q]) != NK_MultiTargetNode) return 1;
+      if (lv == 0) continue;
+      int m = 0, bad = 0;
+      int *sub = nt_subtree_ids((NodeTable *)nt, &rq[q], 1, &m);
+      for (int j = 0; j < m && !bad; j++) {
+        NodeKind sk = nt_kind(nt, sub[j]);
+        if (sk == NK_RequiredParameterNode && nt_str(nt, sub[j], "name"))
+          bad = array_local_kept_lv(c, mi, nt_str(nt, sub[j], "name"), lv - 1, depth + 1) ||
+                (lv == 1 && scope_mutates_array_local(c, mi, nt_str(nt, sub[j], "name"), 1));
+        else if (sk != NK_MultiTargetNode) bad = 1;
+      }
+      free(sub);
+      if (bad) return 1;
+    }
+  }
+  for (int q = 0; q < nn; q++)
+    if (array_local_kept_lv(c, mi, names[q], lv, depth + 1) || (lv == 0 && scope_mutates_array_local(c, mi, names[q], 1))) return 1;
+  return 0;
+}
+/* Does the parameter of program method tmi that takes argument ch (of call arguments node args, a call in
+   scope mi) keep the value, at level lv, or change it at level 0? A *rest holds it one level up. The
+   method's answer goes to the call (call -2: `new`, which drops initialize's). */
+static int target_param_keeps(Compiler *c, int mi, int tmi, int call, int args, int ch, int lv, int depth) {
+  const NodeTable *nt = c->nt;
+  NodeKind ck = nt_kind(nt, ch);
+  if (ck == NK_ArrayNode || ck == NK_HashNode || ck == NK_KeywordHashNode || ck == NK_SplatNode || ck == NK_BlockArgumentNode)
+    return 1;
+  int an = 0, k = -1;
+  const int *av = nt_arr(nt, args, "arguments", &an);
+  for (int q = 0; q < an; q++) {
+    if (av[q] == ch) k = q;
+    if (nt_kind(nt, av[q]) == NK_SplatNode) return 1;
+  }
+  Scope *s = &c->scopes[tmi];
+  const char *pn = NULL;
+  int plv = lv;
+  if (k < 0) return 1;
+  if (s->rest_idx >= 0 && k >= s->rest_idx) {
+    if (s->npost_rest) return 1;
+    pn = s->pnames[s->rest_idx];
+    plv = lv + 1;
+  } else if (k < s->nparams) pn = s->pnames[k];
+  if (!pn || !kept_frame_push(tmi, call, mi)) return 1;
+  int hit = array_local_kept_lv(c, tmi, pn, plv, depth + 1) || (plv == 0 && scope_mutates_array_local(c, tmi, pn, depth + 1));
+  g_kept_nframes--;
+  return hit;
+}
+/* Can program method tmi run with an Array or a Hash as self: a method of Array, Hash, Object, Kernel,
+   BasicObject, a module (which either may include) or the top level? A guarded call to another class's
+   method cannot. */
+static int prog_method_on_container(Compiler *c, int tmi) {
+  static const char *const OWNERS[] = { "Array", "Hash", "Object", "Kernel", "BasicObject", "Enumerable", "Comparable", NULL };
+  int cid = c->scopes[tmi].class_id;
+  if (cid < 0 || cid >= c->nclasses) return 1;
+  const ClassInfo *ci = &c->classes[cid];
+  return !ci->name || str_in(ci->name, OWNERS) || comp_class_is_module(c, ci);
+}
+/* Does the keyword parameter of program method tmi that takes the value of keyword `key` (of a call in scope
+   mi) keep the value, at level lv? A **rest holds it one level up. */
+static int target_keyword_keeps(Compiler *c, int mi, int tmi, int call, const char *key, int lv, int depth) {
+  Scope *s = &c->scopes[tmi];
+  const char *pn = NULL;
+  int plv = lv;
+  for (int j = 0; j < s->nparams && !pn; j++)
+    if (j != s->rest_idx && j != s->kwrest_idx && s->pnames[j] && sp_streq(s->pnames[j], key)) pn = s->pnames[j];
+  if (!pn && s->kwrest_idx >= 0 && s->kwrest_idx < s->nparams) { pn = s->pnames[s->kwrest_idx]; plv = lv + 1; }
+  if (!pn || !kept_frame_push(tmi, call, mi)) return 1;
+  int hit = array_local_kept_lv(c, tmi, pn, plv, depth + 1) || (plv == 0 && scope_mutates_array_local(c, tmi, pn, depth + 1));
+  g_kept_nframes--;
+  return hit;
+}
+/* A builtin's method that reads its receiver or arguments only, and answers a value that is none of them */
+static int array_query_name(const char *n) {
+  static const char *const Q[] = { "size", "length", "count", "empty?", "any?", "none?", "all?", "one?", "include?",
+    "member?", "index", "find_index", "rindex", "==", "!=", "===", "eql?", "equal?", "hash", "inspect", "to_s", "join",
+    "frozen?", "is_a?", "kind_of?", "instance_of?", "nil?", "respond_to?", "class", "key?", "has_key?", "has_value?",
+    "value?", "puts", "print", "format", "sprintf", "<=>", "sum", "pack", "start_with?", "end_with?", "object_id", NULL };
+  return n && str_in(n, Q);
+}
+static int array_value_kept_lv(Compiler *c, int mi, int v, int lv, int depth) {
+  static const char *const STORES[] = { "[]=", "<<", "push", "append", "unshift", "prepend", "insert", "store",
+    "add", "add?", "instance_variable_set", "class_variable_set", "const_set", NULL };
+  static const char *const ELEM_READS[] = { "[]", "fetch", "first", "last", "dig", "values", "at", "sample", "min",
+    "max", "find", "detect", "min_by", "max_by", "shift", "pop", "delete", "delete_at", "slice", NULL };
+  static const char *const SELF_BLOCK[] = { "then", "yield_self", "tap", NULL };
+  static const char *const BLOCK_VALUES[] = { "map", "collect", "flat_map", "collect_concat", "filter_map", "sum",
+    "count", "any?", "all?", "none?", "one?", "find_index", "each_with_index", "each_index", "times", NULL };
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  if (depth > 16 || lv > 3) return 1;
+  VpUp up;
+  VpUpKind uk = vp_climb(nt, par, v, VPS_ALL | VP_BEGIN_BOTH, &up);
+  if (uk == VPU_JUMP) {
+    /* (`return v` answers it; `break v` / `next v` hand it to a block's caller) */
+    if (up.parent >= 0 && nt_kind(nt, up.parent) == NK_ReturnNode) return array_answer_kept(c, mi, lv, depth);
+    return 1;
+  }
+  if (uk != VPU_ENDED || up.parent < 0) return 0;
+  int ch = up.node, p = up.parent;
+  NodeKind pk = nt_kind(nt, p);
+  switch (pk) {
+  case NK_DefNode:
+    return array_answer_kept(c, mi, lv, depth);
+  case NK_LambdaNode:
+    return 1;
+  case NK_BlockNode: {
+    /* (a block's value: a program method may keep it; a builtin's call may answer it) */
+    int call = par[p];
+    if (call < 0 || nt_kind(nt, call) != NK_CallNode || cplan_user(c, call).mi >= 0) return 1;
+    return !vp_dropped(nt, par, call);
+  }
+  case NK_GlobalVariableWriteNode: case NK_GlobalVariableOrWriteNode: case NK_GlobalVariableAndWriteNode:
+  case NK_InstanceVariableWriteNode: case NK_InstanceVariableOrWriteNode: case NK_InstanceVariableAndWriteNode:
+  case NK_ClassVariableWriteNode: case NK_ClassVariableOrWriteNode: case NK_ClassVariableAndWriteNode:
+  case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantPathWriteNode:
+    return nt_ref(nt, p, "value") == ch;
+  case NK_LocalVariableWriteNode: case NK_LocalVariableOrWriteNode: case NK_LocalVariableAndWriteNode: {
+    const char *wn = nt_str(nt, p, "name");
+    if (nt_ref(nt, p, "value") != ch || !wn || sp_streq(wn, name_of_read(nt, v))) return 0;
+    return array_local_kept_lv(c, mi, wn, lv, depth + 1) || (lv == 0 && scope_mutates_array_local(c, mi, wn, 1)) ||
+           (!vp_dropped(nt, par, p) && array_value_kept_lv(c, mi, p, lv, depth + 1));
+  }
+  case NK_ArrayNode: case NK_HashNode: case NK_KeywordHashNode:
+    return array_value_kept_lv(c, mi, p, lv + 1, depth + 1);
+  case NK_AssocNode: {
+    int h = par[p];
+    if (h < 0) return 1;
+    if (nt_kind(nt, h) == NK_HashNode) return array_value_kept_lv(c, mi, h, lv + 1, depth + 1);
+    if (nt_kind(nt, h) != NK_KeywordHashNode) return 1;
+    /* (a keyword argument of a program method, or of a program class's `new`: the keyword parameter of its name) */
+    int args = par[h], call = args >= 0 && nt_kind(nt, args) == NK_ArgumentsNode ? par[args] : -1;
+    int key = nt_ref(nt, p, "key");
+    const char *kn = sym_node_name(nt, key);
+    if (nt_ref(nt, p, "value") != ch || call < 0 || nt_kind(nt, call) != NK_CallNode)
+      return array_value_kept_lv(c, mi, h, lv + 1, depth + 1);
+    int tmi = cplan_user(c, call).mi;
+    const char *cn = nt_str(nt, call, "name");
+    int r = nt_ref(nt, call, "receiver");
+    if (cn && sp_streq(cn, "new")) {
+      int ci = r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode ? const_node_class_index(c, r) : -1;
+      int im = ci >= 0 ? cplan_hook_target(c, call, ci, "initialize", NULL) : -1;
+      if (im >= 0) return !kn || target_keyword_keeps(c, mi, im, -2, kn, lv, depth);
+    }
+    if (tmi >= 0) return !kn || target_keyword_keeps(c, mi, tmi, call, kn, lv, depth);
+    return array_value_kept_lv(c, mi, h, lv + 1, depth + 1);
+  }
+  case NK_SplatNode:   /* (`[*v]`, `push(*v)`: its elements, one level down) */
+    return lv > 0 && array_value_kept_lv(c, mi, p, lv - 1, depth + 1);
+  case NK_MultiWriteNode: {  /* (`$k, _ = v, 1`: a target may be any slot; a local target takes a part, one level down) */
+    if (nt_ref(nt, p, "value") != ch) return 0;
+    int hit = 0;
+    static const char *const keys[] = { "lefts", "rights", NULL };
+    for (int kk = 0; keys[kk] && !hit; kk++) {
+      int m = 0;
+      const int *tv = nt_arr(nt, p, keys[kk], &m);
+      for (int q = 0; q < m && !hit; q++) {
+        int sn = 0;
+        int *sub = nt_subtree_ids((NodeTable *)nt, (int *)&tv[q], 1, &sn);
+        for (int j = 0; j < sn && !hit; j++) {
+          NodeKind sk = nt_kind(nt, sub[j]);
+          const char *tn = nt_str(nt, sub[j], "name");
+          if (sk == NK_LocalVariableTargetNode && tn)
+            hit = lv > 0 && (array_local_kept_lv(c, mi, tn, lv - 1, depth + 1) || (lv == 1 && scope_mutates_array_local(c, mi, tn, 1)));
+          else if (sk != NK_MultiTargetNode) hit = 1;
+        }
+        free(sub);
+      }
+    }
+    return hit || nt_ref(nt, p, "rest") >= 0 || (!vp_dropped(nt, par, p) && array_value_kept_lv(c, mi, p, lv, depth + 1));
+  }
+  case NK_ArgumentsNode: {
+    int call = par[p];
+    const char *cn = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
+    /* (`yield v`, `super(v)`: the block or the parent method may keep it) */
+    if (!cn) return lv > 0;
+    int r = nt_ref(nt, call, "receiver");
+    if (sp_streq(cn, "new")) {
+      int ci = r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode ? const_node_class_index(c, r) : -1;
+      if (ci < 0) return lv > 0;
+      /* (a program class's initialize, asked of the parameter that takes it, as a method's is) */
+      int im = cplan_hook_target(c, call, ci, "initialize", NULL);
+      if (im < 0) return 1;
+      return target_param_keeps(c, mi, im, -2, p, ch, lv, depth);
+    }
+    /* (a call the plan sends to a program method: the parameter that takes it is asked in turn. A boxed
+       receiver may reach a program method of the name the plan cannot name.) */
+    int tmi = cplan_user(c, call).mi;
+    if (tmi >= 0) return target_param_keeps(c, mi, tmi, call, p, ch, lv, depth);
+    if (r >= 0 && repr_of(c, r).kind == RK_BOXED && an_user_defines_method(c, cn)) return 1;
+    if (str_in(cn, STORES)) {
+      /* (a store into a local of the method's own, `t = []; t << v`, keeps it only as far as that container goes) */
+      const char *rn = r >= 0 && nt_kind(nt, r) == NK_LocalVariableReadNode ? nt_str(nt, r, "name") : NULL;
+      LocalVar *rl = rn ? scope_local(&c->scopes[mi], rn) : NULL;
+      if (rl && !rl->is_param && !rl->is_block_param && !sp_streq(rn, name_of_read(nt, v)))
+        return array_local_kept_lv(c, mi, rn, lv + 1, depth + 1) || array_value_kept_lv(c, mi, call, lv + 1, depth + 1);
+      return 1;
+    }
+    if (lv == 0) return 0;
+    /* (a builtin's other method may put what the value holds where it is kept: `$g.concat(t)`) */
+    if (sp_streq(cn, "p") || sp_streq(cn, "pp")) return array_value_kept_lv(c, mi, call, lv, depth + 1);
+    return !array_query_name(cn);
+  }
+  case NK_CallNode: {
+    if (nt_ref(nt, p, "receiver") != ch) return 0;
+    const char *cn = nt_str(nt, p, "name");
+    if (!cn) return 1;
+    /* (a program method on it may keep self: one that an Array or a Hash can run) */
+    int pm = cplan_user(c, p).mi;
+    if (pm >= 0 && prog_method_on_container(c, pm)) return 1;
+    if (pm >= 0) return 0;
+    if (repr_of(c, ch).kind == RK_BOXED && an_user_defines_method(c, cn)) return 1;
+    int pb = nt_ref(nt, p, "block");
+    if (sp_streq(cn, "instance_eval") || sp_streq(cn, "instance_exec") || sp_streq(cn, "send") || sp_streq(cn, "__send__") ||
+        sp_streq(cn, "public_send") || sp_streq(cn, "method") || sp_streq(cn, "define_singleton_method"))
+      return 1;
+    if (pb >= 0) {
+      /* (a block's parameters take its parts, one level down, or itself for `then` and `tap`) */
+      int blv = str_in(cn, SELF_BLOCK) ? lv : lv - 1;
+      if (block_keeps_elems(c, mi, pb, blv, depth)) return 1;
+      /* (these answer what the block answers, or a count: none of its parts) */
+      if (str_in(cn, BLOCK_VALUES)) return 0;
+    }
+    if (array_answers_receiver_name(cn) || sp_streq(cn, "freeze") || str_in(cn, SELF_BLOCK))
+      return array_value_kept_lv(c, mi, p, lv, depth + 1) || (lv == 0 && array_value_changed(c, p));
+    if (lv == 0) return array_mutator_name(cn);
+    if (array_query_name(cn)) return 0;
+    /* (an element read answers a part; any other builtin's call may answer it or a new value that holds its parts) */
+    if (str_in(cn, ELEM_READS))
+      return array_value_kept_lv(c, mi, p, lv - 1, depth + 1) || (lv == 1 && array_value_changed(c, p));
+    return array_value_kept_lv(c, mi, p, lv, depth + 1) || array_value_kept_lv(c, mi, p, lv - 1, depth + 1) ||
+           (lv == 1 && array_value_changed(c, p));
+  }
+  default:
+    return 0;
+  }
+}
+/* Is a read of local `name` in scope mi's own body (not a def, class or module in it), which holds a value at
+   level lv, kept (array_value_kept_lv)? At level 0, a read after a body statement that rebinds the local to
+   a new value is not asked. (A container takes the value by a later store, which a rebind before it does not
+   undo.) */
+static int array_local_kept_lv(Compiler *c, int mi, const char *name, int lv, int depth) {
   const NodeTable *nt = c->nt;
   int root = c->scopes[mi].body;
-  if (root < 0 || depth > 6) return root >= 0;
+  if (root < 0) return 0;
+  if (depth > 16) return 1;
+  /* (a local already being asked, as a recursive method's parameter, adds no new end) */
+  static struct { int mi, lv; const char *name; } asking[24];
+  static int nasking = 0;
+  for (int q = 0; q < nasking; q++) if (asking[q].mi == mi && asking[q].lv == lv && sp_streq(asking[q].name, name)) return 0;
+  if (nasking >= 24) return 1;
+  asking[nasking].mi = mi; asking[nasking].lv = lv; asking[nasking].name = name; nasking++;
   const int *par = comp_parent_map(c);
   int n = 0, hit = 0;
   int *ids = nt_subtree_ids((NodeTable *)nt, &root, 1, &n);
@@ -8590,11 +8828,13 @@ static int array_local_kept(Compiler *c, int mi, const char *name, int depth) {
     int own = 1;
     for (int a = par[id]; a >= 0 && a != root; a = par[a])
       if (nt_kind(nt, a) == NK_DefNode || nt_kind(nt, a) == NK_ClassNode || nt_kind(nt, a) == NK_ModuleNode) { own = 0; break; }
-    if (own && !read_after_fresh_rebind(c, mi, id, name)) hit = array_value_kept(c, mi, id, depth);
+    if (own && !(lv == 0 && read_after_fresh_rebind(c, mi, id, name, lv))) hit = array_value_kept_lv(c, mi, id, lv, depth);
   }
   free(ids);
+  nasking--;
   return hit;
 }
+static int array_local_kept(Compiler *c, int mi, const char *name, int depth) { return array_local_kept_lv(c, mi, name, 0, depth); }
 static int array_local_stored(Compiler *c, int mi, const char *name) { return array_local_kept(c, mi, name, 0); }
 
 static int scope_mutates_array_local(Compiler *c, int mi, const char *name, int depth) {
@@ -8691,6 +8931,12 @@ static int param_rebound_first(Compiler *c, Scope *m, const char *name) {
 static int copied_array_arg_mutated(Compiler *c, Scope *m, int idx, int provided, int *direct) {
   LocalVar *p = m && idx >= 0 && idx < m->nparams && m->pnames[idx] ? scope_local(m, m->pnames[idx]) : NULL;
   *direct = 0;
+  const int *par = comp_parent_map(c);
+  int args = provided >= 0 ? par[provided] : -1;
+  int call = args >= 0 && nt_kind(c->nt, args) == NK_ArgumentsNode && par[args] >= 0 &&
+             nt_kind(c->nt, par[args]) == NK_CallNode ? par[args] : -1;
+  g_kept_nframes = 0;
+  if (m) kept_frame_push((int)(m - c->scopes), call, -1);
   return m && idx >= 0 && idx < m->nparams && m->pnames[idx] &&
          (view_retained(provided) || (nt_kind(c->nt, provided) != NK_ArrayNode && !is_fresh_array(c, provided))) &&
          !param_rebound_first(c, m, m->pnames[idx]) &&
