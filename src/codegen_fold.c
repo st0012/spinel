@@ -8369,9 +8369,60 @@ static NtWalkAction array_alias_cb(const NodeTable *nt, int id, int depth, void 
   return NT_WALK_CONTINUE;
 }
 
+/* Is a read of local `name` in scope mi's own body kept where it outlives the call: the value of a global,
+   instance or class variable or constant write, an element of an Array or Hash literal, or an argument of a
+   store into a container or a slot (`h[k] = a`, `x << a`, `push`, `store`, `instance_variable_set`)? A later
+   write through the slot then changes whatever Array the parameter holds. */
+static int array_local_stored(Compiler *c, int mi, const char *name) {
+  static const char *const STORES[] = { "[]=", "<<", "push", "append", "unshift", "prepend", "insert", "store",
+    "concat", "add", "add?", "replace", "fill", "instance_variable_set", "class_variable_set", "const_set",
+    "define_method", "define_singleton_method", "set", NULL };
+  const NodeTable *nt = c->nt;
+  int root = c->scopes[mi].body;
+  if (root < 0) return 0;
+  const int *par = comp_parent_map(c);
+  int n = 0, hit = 0;
+  int *ids = nt_subtree_ids((NodeTable *)nt, &root, 1, &n);
+  for (int i = 0; i < n && !hit; i++) {
+    int id = ids[i];
+    if (nt_kind(nt, id) != NK_LocalVariableReadNode || !nt_str(nt, id, "name") || !sp_streq(nt_str(nt, id, "name"), name)) continue;
+    int own = 1;
+    for (int a = par[id]; a >= 0 && a != root; a = par[a])
+      if (nt_kind(nt, a) == NK_DefNode || nt_kind(nt, a) == NK_ClassNode || nt_kind(nt, a) == NK_ModuleNode) { own = 0; break; }
+    if (!own) continue;
+    int ch = id, p = par[id];
+    while (p >= 0 && (nt_kind(nt, p) == NK_ParenthesesNode ||
+                      (nt_kind(nt, p) == NK_StatementsNode && par[p] >= 0 && nt_kind(nt, par[p]) == NK_ParenthesesNode)))
+      ch = p, p = par[p];
+    if (p < 0) continue;
+    switch (nt_kind(nt, p)) {
+    case NK_GlobalVariableWriteNode: case NK_GlobalVariableOrWriteNode: case NK_GlobalVariableAndWriteNode:
+    case NK_InstanceVariableWriteNode: case NK_InstanceVariableOrWriteNode: case NK_InstanceVariableAndWriteNode:
+    case NK_ClassVariableWriteNode: case NK_ClassVariableOrWriteNode: case NK_ClassVariableAndWriteNode:
+    case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantPathWriteNode:
+      hit = nt_ref(nt, p, "value") == ch;
+      break;
+    case NK_ArrayNode: case NK_AssocNode: case NK_SplatNode:
+      hit = 1;
+      break;
+    case NK_ArgumentsNode: {
+      int call = par[p];
+      const char *cn = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
+      hit = cn && str_in(cn, STORES);
+      break;
+    }
+    default: break;
+    }
+  }
+  free(ids);
+  return hit;
+}
+
 static int scope_mutates_array_local(Compiler *c, int mi, const char *name, int depth) {
   const NodeTable *nt = c->nt;
   if (depth > 3 || mi < 0) return 0;
+  /* (kept in a slot that outlives the call, the Array is changed through it later: `$k = a; $k << x`) */
+  if (array_local_stored(c, mi, name)) return 1;
   /* matching the name alone missed `a = name; a << x`, which mutates the same array */
   ArrayAliasScan as = { name, {0}, 0 };
   if (c->scopes[mi].body >= 0) nt_walk_preorder(nt, c->scopes[mi].body, array_alias_cb, &as);
@@ -8452,7 +8503,8 @@ static int param_rebound_first(Compiler *c, Scope *m, const char *name) {
 
 /* Would parameter `idx` of `m`, taking argument `provided` as a copy of
    another Array kind, mutate storage the caller still holds? 1 where the
-   method mutates the parameter itself (*direct 1) or hands it on to where
+   method mutates the parameter itself (*direct 1), keeps it where it outlives
+   the call (array_local_stored, *direct 3), or hands it on to where
    it is (push_widened), or answers it (param_answered, *direct 2); 0 for a
    literal or a new Array, whose copy is the only
    one there is, and where the method binds the parameter to another value
@@ -8463,7 +8515,8 @@ static int copied_array_arg_mutated(Compiler *c, Scope *m, int idx, int provided
   return m && idx >= 0 && idx < m->nparams && m->pnames[idx] &&
          (view_retained(provided) || (nt_kind(c->nt, provided) != NK_ArrayNode && !is_fresh_array(c, provided))) &&
          !param_rebound_first(c, m, m->pnames[idx]) &&
-         ((*direct = scope_mutates_array_local(c, (int)(m - c->scopes), m->pnames[idx], 0)) ||
+         ((array_local_stored(c, (int)(m - c->scopes), m->pnames[idx]) && (*direct = 3)) ||
+          (*direct = scope_mutates_array_local(c, (int)(m - c->scopes), m->pnames[idx], 0)) ||
           (p && p->push_widened) ||
           (param_answered(c, m, m->pnames[idx], provided) && (*direct = 2)));
 }
@@ -8482,6 +8535,7 @@ void refuse_copied_array_arg(Compiler *c, Scope *m, int idx, int provided, TyKin
              "(an rbs seed, or callers that all pass Array[%s]), or build the argument as a general Array.",
              at == TY_INT_ARRAY ? "Integer" : at == TY_STR_ARRAY ? "String" : "Float",
              m->name ? m->name : "?", m->pnames[idx],
+             direct == 3 ? "keeps where it can be changed later" :
              direct == 2 ? "returns, the caller then holding the copy" : direct ? "mutates" : "hands on to where it is mutated",
              at == TY_INT_ARRAY ? "Integer" : at == TY_STR_ARRAY ? "String" : "Float");
     unsupported_feature(c, provided, msg);
@@ -8505,6 +8559,7 @@ void refuse_copied_poly_array_arg(Compiler *c, Scope *m, int idx, int provided, 
              "the argument would be copied into an Array[%s], so the mutation would not reach the caller's "
              "array. Build the argument as an Array[%s], or declare the parameter as Array[untyped].",
              m->name ? m->name : "?", m->pnames[idx], k,
+             direct == 3 ? "keeps where it can be changed later" :
              direct == 2 ? "returns, the caller then holding the copy" : direct ? "mutates" : "hands on to where it is mutated", k, k);
     unsupported_feature(c, provided, msg);
   }
