@@ -10226,6 +10226,7 @@ static int lower_hash_merge_shape(Compiler *c, LowerCtx *lc, int id, const char 
    Proc, that block is still the Symbol's lambda. */
 /* Is def d a plain statement that runs first in its file: the first statement of the file's body, or the
    first of a `class Object` or `module Kernel` body that is the file's first statement? */
+int an_prog_may_edit_method(Compiler *c, const char *nm);
 static int own_proc_def_first(Compiler *c, int d) {
   const NodeTable *nt = c->nt;
   const int *par = comp_parent_map(c);
@@ -10250,8 +10251,8 @@ static NtWalkAction own_proc_super_cb(const NodeTable *nt, int id, int depth, vo
 }
 /* Does bare call `proc { }` bex surely run the program's own `proc`? Only for one shape, an allow-list: the
    program has one def of the name, with no receiver and no `super`, written first in a file (own_proc_def_first),
-   so that it is Object's for every self before any other code of that file runs; the call is in that file; and no
-   Symbol or String spells the name (alias_method, remove_method, undef, define_method, send, method). */
+   so that it is Object's for every self before any other code of that file runs; the call is in that file, the
+   program's only one; and no code may rename, remove or reach the def by a name (an_prog_may_edit_method). */
 static int own_proc_sure_at(Compiler *c, int bex) {
   const NodeTable *nt = c->nt;
   const char *nm = nt_str(nt, bex, "name");
@@ -10264,10 +10265,35 @@ static int own_proc_sure_at(Compiler *c, int bex) {
   }
   if (one < 0 || !own_proc_def_first(c, one) || nt_walk_preorder(nt, one, own_proc_super_cb, NULL)) return 0;
   if (nt_int(nt, one, "node_file", -1) != nt_int(nt, bex, "node_file", -2)) return 0;
-  NT_FOREACH_KIND(nt, NK_SymbolNode, y) if (nt_str(nt, y, "value") && sp_streq(nt_str(nt, y, "value"), nm)) return 0;
-  NT_FOREACH_KIND(nt, NK_StringNode, y) if (nt_str(nt, y, "content") && strstr(nt_str(nt, y, "content"), nm)) return 0;
-  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) if (lit_name_is(nt, nt_ref(nt, a, "new_name"), nm) || lit_name_is(nt, nt_ref(nt, a, "old_name"), nm)) return 0;
-  return 1;
+  int files = 0;
+  NT_FOREACH_KIND(nt, NK_ProgramNode, pg) if (!nt_int(nt, pg, "node_bi", 0) && ++files > 1) return 0;
+  return !an_prog_may_edit_method(c, nm);
+}
+/* See analyze_internal.h. */
+int an_prog_may_edit_method(Compiler *c, const char *nm) {
+  const NodeTable *nt = c->nt;
+  static const char *const EDITS[] = { "remove_method", "undef_method", "alias_method", "define_method",
+    "define_singleton_method", "instance_method", "public_instance_method", "method", "public_method",
+    "singleton_method", "send", "__send__", "public_send", "method_added", "singleton_method_added", "to_sym",
+    "intern", "__method__", "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
+    "module_exec", "eval", NULL };
+  NT_FOREACH_KIND(nt, NK_PreExecutionNode, u) { (void)u; return 1; }
+  NT_FOREACH_KIND(nt, NK_UndefNode, u) if (!nt_int(nt, u, "node_bi", 0)) return 1;
+  NT_FOREACH_KIND(nt, NK_InterpolatedSymbolNode, u) if (!nt_int(nt, u, "node_bi", 0)) return 1;
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, u) if (!nt_int(nt, u, "node_bi", 0)) return 1;
+  NT_FOREACH_KIND(nt, NK_SymbolNode, y)
+    if (!nt_int(nt, y, "node_bi", 0) && nt_str(nt, y, "value") && strstr(nt_str(nt, y, "value"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_StringNode, y)
+    if (!nt_int(nt, y, "node_bi", 0) && nt_str(nt, y, "content") && strstr(nt_str(nt, y, "content"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    const char *dn = nt_str(nt, d, "name");
+    if (!nt_int(nt, d, "node_bi", 0) && dn && str_in(dn, EDITS)) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    const char *kn = nt_str(nt, k, "name");
+    if (!nt_int(nt, k, "node_bi", 0) && kn && str_in(kn, EDITS)) return 1;
+  }
+  return 0;
 }
 static void lower_proc_literal_block_arg(Compiler *c, int id, const char *nm, int recv) {
   NodeTable *nt = (NodeTable *)c->nt;

@@ -1128,6 +1128,9 @@ LocalVar *when_eqq_param(Compiler *c, int wn, int cond);
 int narrow_site_boxed_block_params(Compiler *c);
 /* Prefix call id with n statements. stm has room for the call at stm[n]. */
 void fwd_wrap_call(Compiler *c, int id, int *stm, int n);
+/* May the program's own code rename, remove, redefine by a name or reach by a name the method nm (alias,
+   undef, remove_method, define_method, send, method, an eval, a name built at run time, a BEGIN)? (analyze.c) */
+int an_prog_may_edit_method(Compiler *c, const char *nm);
 int desugar_to_proc_block_arg(Compiler *c);
 int desugar_proc_expr_block_arg(Compiler *c);
 int desugar_to_hash_splat(Compiler *c);

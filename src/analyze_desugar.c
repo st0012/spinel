@@ -29466,7 +29466,8 @@ static int fwd_drop_nil_block_arg(Compiler *c, NodeTable *nt, int id, int ex) {
   if (!(nt_ref(nt, id, "receiver") >= 0 || sp_streq(nt_str(nt, id, "name"), "loop") || fwd_enum_copy_call(nt, id) ||
         (sp_streq(nt_str(nt, id, "name"), "catch") && cplan_bare_kernel(c, id))))
     return 0;
-  if (call_ex && (nt_safe_nav(nt, id) || subtree_has_side_effect(c, nt_ref(nt, id, "receiver")) ||
+  if (call_ex && (nt_safe_nav(nt, id) || !nt_str(nt, ex, "name") || an_prog_may_edit_method(c, nt_str(nt, ex, "name")) ||
+                  subtree_has_side_effect(c, nt_ref(nt, id, "receiver")) ||
                   subtree_has_side_effect(c, nt_ref(nt, id, "arguments"))))
     return 0;
   nt_node_set_ref(nt, id, "block", -1);
