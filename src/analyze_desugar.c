@@ -1231,10 +1231,62 @@ static int json_program_defines_parse(Compiler *c, const NodeTable *nt) {
   }
   return 0;
 }
+/* whether the program may give JSON a parse in another way than a def
+   json_program_defines_parse reads: a method made by name
+   (`JSON.define_singleton_method(:parse)`, define_method or alias_method
+   of "parse", `alias parse x`), a `def parse` in a block
+   (`JSON.instance_eval { def parse }`, a `Module.new` body) or on a
+   receiver that is not a constant or self, or a module's `def parse`
+   where the program also has an extend, include or prepend (a module
+   that JSON's singleton class takes: `JSON.singleton_class.prepend(Wrap)`,
+   `JSON.extend(M)`). The json package's own files are left out. */
+static int json_program_may_replace_parse(Compiler *c, const NodeTable *nt) {
+  static const char *const makers[] = { "define_singleton_method", "define_method", "alias_method", NULL };
+  int mod_parse = 0, mixin = 0;
+  const int *par = NULL;
+  for (int id = 0; id < nt->count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    if (k != NK_CallNode && k != NK_DefNode && k != NK_AliasMethodNode) continue;
+    if (nt_int(nt, id, "node_bi", 0) || json_package_file(nt_file_path(nt, (int)nt_int(nt, id, "node_file", 0)))) continue;
+    if (k == NK_AliasMethodNode) {
+      const char *nn = an_literal_name(nt, nt_ref(nt, id, "new_name"));
+      if (nn && sp_streq(nn, "parse")) return 1;
+      continue;
+    }
+    const char *nm = nt_str(nt, id, "name");
+    if (!nm) continue;
+    if (k == NK_CallNode) {
+      if (sp_streq(nm, "extend") || sp_streq(nm, "include") || sp_streq(nm, "prepend")) { mixin = 1; continue; }
+      for (int i = 0; makers[i]; i++) {
+        if (!sp_streq(nm, makers[i])) continue;
+        int an = 0; const int *av = nt_call_args(nt, id, &an);
+        const char *fn = an >= 1 && av ? an_literal_name(nt, av[0]) : NULL;
+        /* (a name known only at run time may be "parse") */
+        if (!fn || sp_streq(fn, "parse")) return 1;
+      }
+      continue;
+    }
+    if (!sp_streq(nm, "parse")) continue;
+    int r = nt_ref(nt, id, "receiver");
+    if (r >= 0) {
+      NodeKind rk = nt_kind(nt, r);
+      if (rk != NK_SelfNode && !nt_is_const_ref_kind(rk)) return 1;
+      continue;
+    }
+    if (!par) par = comp_parent_map(c);
+    if (!par) return 1;
+    int q = par[id];
+    while (q >= 0 && nt_kind(nt, q) != NK_SingletonClassNode && nt_kind(nt, q) != NK_ModuleNode &&
+           nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_DefNode && nt_kind(nt, q) != NK_BlockNode) q = par[q];
+    if (q >= 0 && nt_kind(nt, q) == NK_BlockNode) return 1;
+    if (q >= 0 && nt_kind(nt, q) == NK_ModuleNode) mod_parse = 1;
+  }
+  return mod_parse && mixin;
+}
 int desugar_json_parse_core(Compiler *c) {
   if (!sp_feature_required("json")) return 0;
   NodeTable *nt = (NodeTable *)c->nt;
-  if (json_program_defines_parse(c, nt)) return 0;
+  if (json_program_defines_parse(c, nt) || json_program_may_replace_parse(c, nt)) return 0;
   int changed = 0;
   static const char *const calls_of[] = { "parse", NULL };
   int *calls, ncalls = an_calls_named_any(c, calls_of, nt->count, &calls);
