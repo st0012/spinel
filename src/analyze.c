@@ -10224,6 +10224,7 @@ static int lower_hash_merge_shape(Compiler *c, LowerCtx *lc, int id, const char 
    A Symbol's lambda (`m(&:+.to_proc)`) passes the block `&:+` passes
    (sym_proc_yield_block), as the parser spells `&:word.to_proc`; made a
    Proc, that block is still the Symbol's lambda. */
+static int proc_off_its_classes(Compiler *c, int id);
 static void lower_proc_literal_block_arg(Compiler *c, int id, const char *nm, int recv) {
   NodeTable *nt = (NodeTable *)c->nt;
   int blkref = nt_call_block_arg(nt, id);
@@ -10243,6 +10244,8 @@ static void lower_proc_literal_block_arg(Compiler *c, int id, const char *nm, in
   if (!to_lambda && lname && is_proc_constructor(lname) && (stp || !is_lambda_constructor(lname)) &&
       nt_ref(nt, bex, "receiver") < 0 && lblk >= 0 &&
       nt_kind(nt, lblk) == NK_BlockNode &&
+      /* (the program's own `proc` answers what it answers, not a Proc of its block) */
+      ((!an_user_defines_method(c, lname) && !ct_method_defined(nt, lname)) || proc_off_its_classes(c, bex)) &&
       !(recv < 0 && sp_streq(nm, "loop") && (stp || vp_first_jump(nt, lblk, VJ_BREAK) >= 0))) {
     if (stp) nt_pass_flag_set(nt, lblk, NT_PF_STP_ARITY);
     nt_node_set_ref(nt, id, "block", stp ? sym_proc_yield_block(c, bex, lblk) : lblk);

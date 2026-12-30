@@ -29458,12 +29458,22 @@ static int fwd_is_enum_to_a_hop(Compiler *c, const NodeTable *nt, int hop) {
 static int fwd_drop_nil_block_arg(Compiler *c, NodeTable *nt, int id, int ex) {
   if (ex < 0) return 0;
   NodeKind exk = nt_kind(nt, ex);
-  if (!((exk == NK_LocalVariableReadNode && !g_infer_optimistic) || exk == NK_NilNode)) return 0;
+  /* (a call that answers nil, `m(&own_proc { })` or `m(&mk)`, still runs: ahead of the call, where the
+     receiver and the arguments it would run after have no effect of their own to run first) */
+  int call_ex = exk == NK_CallNode && !g_infer_optimistic;
+  if (!((exk == NK_LocalVariableReadNode && !g_infer_optimistic) || exk == NK_NilNode || call_ex)) return 0;
   if (infer_type(c, ex) != TY_NIL) return 0;
   if (!(nt_ref(nt, id, "receiver") >= 0 || sp_streq(nt_str(nt, id, "name"), "loop") || fwd_enum_copy_call(nt, id) ||
         (sp_streq(nt_str(nt, id, "name"), "catch") && cplan_bare_kernel(c, id))))
     return 0;
+  if (call_ex && (nt_safe_nav(nt, id) || subtree_has_side_effect(c, nt_ref(nt, id, "receiver")) ||
+                  subtree_has_side_effect(c, nt_ref(nt, id, "arguments"))))
+    return 0;
   nt_node_set_ref(nt, id, "block", -1);
+  if (call_ex) {
+    int stm[2] = { ex, -1 };
+    fwd_wrap_call(c, id, stm, 1);
+  }
   an_blockless_answer(nt, id);
   int hop = nt_ref(nt, id, "receiver");
   if (fwd_is_enum_to_a_hop(c, nt, hop))
