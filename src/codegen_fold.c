@@ -8600,8 +8600,7 @@ static int array_local_stored(Compiler *c, int mi, const char *name) { return ar
 static int scope_mutates_array_local(Compiler *c, int mi, const char *name, int depth) {
   const NodeTable *nt = c->nt;
   if (depth > 3 || mi < 0) return 0;
-  /* (kept in a slot that outlives the call, the Array is changed through it later: `$k = a; $k << x`) */
-  if (depth > 0 && array_local_stored(c, mi, name)) return 1;
+
   /* matching the name alone missed `a = name; a << x`, which mutates the same array */
   ArrayAliasScan as = { name, {0}, 0 };
   if (c->scopes[mi].body >= 0) nt_walk_preorder(nt, c->scopes[mi].body, array_alias_cb, &as);
@@ -8633,7 +8632,8 @@ static int scope_mutates_array_local(Compiler *c, int mi, const char *name, int 
           scope_mutates_array_local(c, tmi, c->scopes[tmi].pnames[k], depth + 1)) return 1;
     }
   }
-  return 0;
+  /* (kept in a slot that outlives the call, the Array is changed through it later: `$k = a; $k << x`) */
+  return depth > 0 && array_local_stored(c, mi, name);
 }
 
 /* Does method m's first statement bind parameter `name` to a new Array
@@ -8694,10 +8694,10 @@ static int copied_array_arg_mutated(Compiler *c, Scope *m, int idx, int provided
   return m && idx >= 0 && idx < m->nparams && m->pnames[idx] &&
          (view_retained(provided) || (nt_kind(c->nt, provided) != NK_ArrayNode && !is_fresh_array(c, provided))) &&
          !param_rebound_first(c, m, m->pnames[idx]) &&
-         ((array_local_stored(c, (int)(m - c->scopes), m->pnames[idx]) && (*direct = 3)) ||
-          (*direct = scope_mutates_array_local(c, (int)(m - c->scopes), m->pnames[idx], 0)) ||
+         ((*direct = scope_mutates_array_local(c, (int)(m - c->scopes), m->pnames[idx], 0)) ||
           (p && p->push_widened) ||
-          (param_answered(c, m, m->pnames[idx], provided) && (*direct = 2)));
+          (param_answered(c, m, m->pnames[idx], provided) && (*direct = 2)) ||
+          (array_local_stored(c, (int)(m - c->scopes), m->pnames[idx]) && (*direct = 3)));
 }
 
 /* Refuse an Array[Integer] / [String] / [Float] argument `provided` that
