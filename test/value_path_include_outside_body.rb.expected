@@ -1,0 +1,20 @@
+Base::Foo
+K: inc
+C2: inc
+K3: inc
+P: inc
+Own: own
+Two: inc2
+Sub: inc
+M2: inc2
+Base: base
+Inc: inc
+Inc2: inc2
+Late: inc2
+OP: op
+NameError
+NameError
+TypeError
+nil
+"constant"
+nil

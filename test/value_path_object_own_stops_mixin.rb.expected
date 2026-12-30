@@ -1,0 +1,12 @@
+[K, NameError]
+[Object, Foo]
+[Inc, Inc::Foo]
+[Cst, 5]
+[KC, 5]
+[MC, 5]
+[Plain, NameError]
+[BO, NameError]
+[Comparable, NameError]
+nil
+"constant"
+nil

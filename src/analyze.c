@@ -3802,6 +3802,8 @@ typedef struct {
   int *hfirst, *hnext;  /* the class and module nodes that open each class */
   int bad;              /* a class whose ancestors are not readable */
   int built;
+  unsigned char *read;  /* the include and prepend statements the bodies show */
+  int loose;            /* an include or prepend the bodies do not show */
 } DynAnc;
 /* The class or module an include or prepend argument names; -2 for a
    builtin module (Comparable, Kernel: no program constant), -1 for one
@@ -3869,6 +3871,7 @@ static int dyn_anc_build(Compiler *c, DynAnc *d, int k, int depth) {
       const char *cn = nt_str(nt, bb[j], "name");
       int pre = cn && sp_streq(cn, "prepend");
       if (!pre && !(cn && sp_streq(cn, "include"))) continue;
+      d->read[bb[j]] = 1;
       int an; const int *av = nt_call_args(nt, bb[j], &an);
       if (an == 0) ok = 0;
       /* (`include A, B` mixes B in first, then A) */
@@ -3917,6 +3920,7 @@ static void dyn_anc_all(Compiler *c, DynAnc *d) {
   d->nanc = sp_xmalloc(sizeof(int) * ((size_t)nk + 1));
   d->hfirst = sp_xmalloc(sizeof(int) * ((size_t)nk + 1));
   d->hnext = sp_xmalloc(sizeof(int) * ((size_t)nn + 1));
+  d->read = sp_xcalloc((size_t)nn + 1, 1);
   for (int k = 0; k < nk; k++) { d->nanc[k] = -2; d->hfirst[k] = -1; }
   for (int h = nn - 1; h >= 0; h--) {
     d->hnext[h] = -1;
@@ -3935,11 +3939,23 @@ static void dyn_anc_all(Compiler *c, DynAnc *d) {
   int obj = comp_core_class(c, CORE_OBJECT), bo = comp_core_class(c, CORE_BASIC_OBJECT);
   for (int k = 0; k < nk && !d->bad; k++)
     if (c->classes[k].name && k != obj && k != bo) dyn_anc_build(c, d, k, 0);
+  /* An include or prepend the walk did not read (`K.include(M)`, one under
+     an if, in a block, in a method, in Object's body, or a Symbol or String
+     of the name that send can call) can change a class's ancestors at run
+     time: then the ancestors above may be wrong for some class (loose). */
+  for (int h = 0; h < nn && !d->loose; h++) {
+    if (nt_int(nt, h, "node_bi", 0)) continue;
+    NodeKind hk = nt_kind(nt, h);
+    const char *v = hk == NK_CallNode ? nt_str(nt, h, "name") : hk == NK_SymbolNode ? nt_str(nt, h, "value") :
+                    hk == NK_StringNode ? nt_str(nt, h, "content") : NULL;
+    if (!v || !(sp_streq(v, "include") || sp_streq(v, "prepend"))) continue;
+    if (hk != NK_CallNode || !d->read[h]) d->loose = 1;
+  }
 }
 static void dyn_anc_free(Compiler *c, DynAnc *d) {
   if (!d->built) return;
   for (int k = 0; k < c->nclasses; k++) free(d->anc[k]);
-  free(d->anc); free(d->nanc); free(d->hfirst); free(d->hnext);
+  free(d->anc); free(d->nanc); free(d->hfirst); free(d->hnext); free(d->read);
 }
 static int dyn_anc_has(const DynAnc *d, int k, int a) {
   for (int j = 0; j < d->nanc[k]; j++) if (d->anc[k][j] == a) return 1;
@@ -4326,6 +4342,31 @@ static int dyn_path_hold_root(Compiler *c, int id, const unsigned char *keep, in
   for (int t = 0; t < ntodo; t++) if (todo[t] == top) todo[t] = in;
   return top == id ? in : id;
 }
+/* A new read of class or module k's constant, `Ext` */
+static int dyn_holder_node(Compiler *c, int k) {
+  int r = te_const((NodeTable *)c->nt, c->classes[k].name);
+  if (r >= 0) comp_node_set_class(c, r, k);
+  return r;
+}
+static int dyn_and_or(NodeTable *nt, const char *kind, int l, int r) {
+  int n = nt_new_node(nt, kind);
+  nt_node_set_ref(nt, n, "left", l);
+  nt_node_set_ref(nt, n, "right", r);
+  return n;
+}
+/* `!(B >= m) || m.ancestors.index(A) < m.ancestors.index(B)`: A comes
+   before B along m's ancestors, or m does not have B (a and b are new
+   reads of A and B) */
+static int dyn_anc_before(Compiler *c, int par, int a, int b) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int has = te_call(nt, b, ">=", te_args1(nt, dyn_parent_copy(nt, par)), -1);
+  int nh = te_call(nt, has, "!", -1, -1);
+  int b2 = nt_kind(nt, b) == NK_ConstantReadNode ? dyn_arm_copy(c, b) : -1;
+  if (b2 < 0) return -1;
+  int ia = te_call(nt, te_call(nt, dyn_parent_copy(nt, par), "ancestors", -1, -1), "index", te_args1(nt, a), -1);
+  int ib = te_call(nt, te_call(nt, dyn_parent_copy(nt, par), "ancestors", -1, -1), "index", te_args1(nt, b2), -1);
+  return dyn_and_or(nt, "OrNode", nh, te_call(nt, ia, "<", te_args1(nt, ib), -1));
+}
 static void desugar_dyn_parent_class_leaf(Compiler *c) {
   unsigned long long work = nt_work_now();   /* (spinel-work's step, make scale-test) */
   NodeTable *nt = (NodeTable *)c->nt;
@@ -4509,7 +4550,59 @@ static void desugar_dyn_parent_class_leaf(Compiler *c) {
     if (dq >= 0) mif = nt_new_node(nt, "NilNode");
     nt_node_set_ref(nt, els, "statements", te_stmts1(nt, mif));
     int tail_arm = els;
-    if (top >= 0) {
+    /* When an include or prepend the class bodies do not show may change a
+       class's ancestors at run time (danc.loose), the ancestors read below
+       may be wrong, and so would a fixed order of the arms. Then the arms
+       ask m's ancestors at run time, as CRuby does: m's own Foo first, then
+       Object's own where m is Object, then the holder that comes first along
+       m.ancestors. (Object's own Foo stops the walk there: `K::Foo` raises
+       NameError though a module Object includes has a Foo.) A program that
+       defines its own ancestors or index keeps the fixed order. */
+    dyn_anc_all(c, &danc);
+    int loose = !danc.bad && danc.loose && na > 0 && na <= 8 &&
+                !prog_defines_method_named(nt, "ancestors") && !prog_defines_method_named(nt, "index");
+    for (int i = 0; i < na && loose; i++)
+      if (arms_k[i] < 0 || arms_k[i] >= c->nclasses || !c->classes[arms_k[i]].name) loose = 0;
+    if (loose) {
+      for (int i = na - 1; i >= 0; i--) {
+        int ism = te_call(nt, dyn_parent_copy(nt, par), "is_a?", te_args1(nt, te_const(nt, "Module")), -1);
+        int le = te_call(nt, dyn_holder_node(c, arms_k[i]), ">=", te_args1(nt, dyn_parent_copy(nt, par)), -1);
+        int cond = dyn_and_or(nt, "AndNode", ism, le);
+        for (int j = 0; j <= na; j++) {
+          if (j == i || (j == na && top < 0)) continue;
+          int b = j < na ? dyn_holder_node(c, arms_k[j]) : te_const(nt, "Object");
+          int bf = dyn_anc_before(c, par, dyn_holder_node(c, arms_k[i]), b);
+          if (bf < 0) { loose = 0; break; }
+          cond = dyn_and_or(nt, "AndNode", cond, bf);
+        }
+        if (!loose) break;
+        int ifn = nt_new_node(nt, "IfNode");
+        nt_node_set_ref(nt, ifn, "predicate", cond);
+        nt_node_set_ref(nt, ifn, "statements", te_stmts1(nt, dyn_arm_asked(nt, arms_c[i], dq)));
+        nt_node_set_ref(nt, ifn, "subsequent", tail_arm);
+        tail_arm = ifn;
+      }
+      if (!loose) tail_arm = els;
+    }
+    if (loose) {
+      if (top >= 0) {
+        int cond = te_call(nt, dyn_parent_copy(nt, par), "equal?", te_args1(nt, te_const(nt, "Object")), -1);
+        int ifn = nt_new_node(nt, "IfNode");
+        nt_node_set_ref(nt, ifn, "predicate", cond);
+        nt_node_set_ref(nt, ifn, "statements", te_stmts1(nt, dyn_arm_asked(nt, top, dq)));
+        nt_node_set_ref(nt, ifn, "subsequent", tail_arm);
+        tail_arm = ifn;
+      }
+      for (int i = na - 1; i >= 0; i--) {
+        int cond = te_call(nt, dyn_holder_node(c, arms_k[i]), "equal?", te_args1(nt, dyn_parent_copy(nt, par)), -1);
+        int ifn = nt_new_node(nt, "IfNode");
+        nt_node_set_ref(nt, ifn, "predicate", cond);
+        nt_node_set_ref(nt, ifn, "statements", te_stmts1(nt, dyn_arm_asked(nt, dyn_arm_copy(c, arms_c[i]), dq)));
+        nt_node_set_ref(nt, ifn, "subsequent", tail_arm);
+        tail_arm = ifn;
+      }
+    }
+    if (top >= 0 && !loose) {
       int obj = te_const(nt, "Object");
       int cond = te_call(nt, dyn_parent_copy(nt, par), "equal?", te_args1(nt, obj), -1);
       int ifn = nt_new_node(nt, "IfNode");
@@ -4529,8 +4622,7 @@ static void desugar_dyn_parent_class_leaf(Compiler *c) {
        before its ancestors. When some class's ancestors are not readable,
        the holders' arms stay alone, as before. */
     int ex_k[64], ex_a[64], nex = 0;
-    dyn_anc_all(c, &danc);
-    if (!danc.bad) {
+    if (!danc.bad && !loose) {
       int nk = c->nclasses;
       int *kf = sp_xmalloc(sizeof(int) * ((size_t)nk + 1));
       unsigned char *need = sp_xcalloc((size_t)nk + 1, 1);
@@ -4602,7 +4694,7 @@ static void desugar_dyn_parent_class_leaf(Compiler *c) {
           ex_k[j] = ex_k[j - 1]; ex_a[j] = ex_a[j - 1]; ex_k[j - 1] = t0; ex_a[j - 1] = t1;
         }
     }
-    for (int i = na - 1; i >= 0; i--) {
+    for (int i = na - 1; i >= 0 && !loose; i--) {
       int ism = te_call(nt, dyn_parent_copy(nt, par), "is_a?", te_args1(nt, te_const(nt, "Module")), -1);
       /* (Holder >= m, not m <= Holder: the same answer, and it builds where
          m is never a module, a value the TypeError arm takes) */
