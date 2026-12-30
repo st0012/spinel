@@ -10224,7 +10224,51 @@ static int lower_hash_merge_shape(Compiler *c, LowerCtx *lc, int id, const char 
    A Symbol's lambda (`m(&:+.to_proc)`) passes the block `&:+` passes
    (sym_proc_yield_block), as the parser spells `&:word.to_proc`; made a
    Proc, that block is still the Symbol's lambda. */
-static int proc_off_its_classes(Compiler *c, int id);
+/* Is def d a plain statement that runs first in its file: the first statement of the file's body, or the
+   first of a `class Object` or `module Kernel` body that is the file's first statement? */
+static int own_proc_def_first(Compiler *c, int d) {
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  int st = par[d], n = 0;
+  const int *b = st >= 0 && nt_kind(nt, st) == NK_StatementsNode ? nt_arr(nt, st, "body", &n) : NULL;
+  if (!b || n < 1 || b[0] != d) return 0;
+  int up = par[st];
+  if (up >= 0 && nt_kind(nt, up) == NK_ProgramNode) return 1;
+  if (up < 0 || (nt_kind(nt, up) != NK_ClassNode && nt_kind(nt, up) != NK_ModuleNode)) return 0;
+  int cp = nt_ref(nt, up, "constant_path");
+  if (cp < 0 || nt_kind(nt, cp) != NK_ConstantReadNode || nt_ref(nt, up, "superclass") >= 0) return 0;
+  const char *cn = nt_str(nt, cp, "name");
+  if (!cn || !sp_streq(cn, nt_kind(nt, up) == NK_ClassNode ? "Object" : "Kernel")) return 0;
+  int ost = par[up], on = 0;
+  const int *ob = ost >= 0 && nt_kind(nt, ost) == NK_StatementsNode ? nt_arr(nt, ost, "body", &on) : NULL;
+  return ob && on >= 1 && ob[0] == up && par[ost] >= 0 && nt_kind(nt, par[ost]) == NK_ProgramNode;
+}
+static NtWalkAction own_proc_super_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  (void)depth; (void)ud;
+  NodeKind k = nt_kind(nt, id);
+  return k == NK_SuperNode || k == NK_ForwardingSuperNode ? NT_WALK_STOP : NT_WALK_CONTINUE;
+}
+/* Does bare call `proc { }` bex surely run the program's own `proc`? Only for one shape, an allow-list: the
+   program has one def of the name, with no receiver and no `super`, written first in a file (own_proc_def_first),
+   so that it is Object's for every self before any other code of that file runs; the call is in that file; and no
+   Symbol or String spells the name (alias_method, remove_method, undef, define_method, send, method). */
+static int own_proc_sure_at(Compiler *c, int bex) {
+  const NodeTable *nt = c->nt;
+  const char *nm = nt_str(nt, bex, "name");
+  if (!nm || !sp_streq(nm, "proc")) return 0;
+  int one = -1;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    if (nt_int(nt, d, "node_bi", 0) || !nt_str(nt, d, "name") || !sp_streq(nt_str(nt, d, "name"), nm)) continue;
+    if (one >= 0 || nt_ref(nt, d, "receiver") >= 0) return 0;
+    one = d;
+  }
+  if (one < 0 || !own_proc_def_first(c, one) || nt_walk_preorder(nt, one, own_proc_super_cb, NULL)) return 0;
+  if (nt_int(nt, one, "node_file", -1) != nt_int(nt, bex, "node_file", -2)) return 0;
+  NT_FOREACH_KIND(nt, NK_SymbolNode, y) if (nt_str(nt, y, "value") && sp_streq(nt_str(nt, y, "value"), nm)) return 0;
+  NT_FOREACH_KIND(nt, NK_StringNode, y) if (nt_str(nt, y, "content") && strstr(nt_str(nt, y, "content"), nm)) return 0;
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) if (lit_name_is(nt, nt_ref(nt, a, "new_name"), nm) || lit_name_is(nt, nt_ref(nt, a, "old_name"), nm)) return 0;
+  return 1;
+}
 static void lower_proc_literal_block_arg(Compiler *c, int id, const char *nm, int recv) {
   NodeTable *nt = (NodeTable *)c->nt;
   int blkref = nt_call_block_arg(nt, id);
@@ -10244,10 +10288,10 @@ static void lower_proc_literal_block_arg(Compiler *c, int id, const char *nm, in
   if (!to_lambda && lname && is_proc_constructor(lname) && (stp || !is_lambda_constructor(lname)) &&
       nt_ref(nt, bex, "receiver") < 0 && lblk >= 0 &&
       nt_kind(nt, lblk) == NK_BlockNode &&
-      /* (the program's own `proc` answers what it answers, not a Proc of its block; a block run with
-         another self, a class builder's or class_eval's, keeps the literal) */
-      ((!an_user_defines_method(c, lname) && !ct_method_defined(nt, lname)) || proc_off_its_classes(c, bex) ||
-       is_block_self_call(rcn, nm)) &&
+      /* (the program's own `proc` answers what it answers, not a Proc of its block, where its one def is sure
+         to bind the call: own_proc_sure_at; a block run with another self, a class builder's or class_eval's,
+         keeps the literal) */
+      (!own_proc_sure_at(c, bex) || is_block_self_call(rcn, nm)) &&
       !(recv < 0 && sp_streq(nm, "loop") && (stp || vp_first_jump(nt, lblk, VJ_BREAK) >= 0))) {
     if (stp) nt_pass_flag_set(nt, lblk, NT_PF_STP_ARITY);
     nt_node_set_ref(nt, id, "block", stp ? sym_proc_yield_block(c, bex, lblk) : lblk);
