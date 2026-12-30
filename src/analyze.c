@@ -4349,7 +4349,7 @@ static void desugar_dyn_parent_class_leaf(Compiler *c) {
     if (pk == NK_ConstantPathNode && !dyn_path_value_root(c, par)) continue;
     const char *nm = nt_str(nt, id, "name");
     int nested = 0;
-    if (!nm || class_leaf_count(c, nm, &nested) < 2 || !nested) continue;
+    if (!nm || class_leaf_count(c, nm, &nested) < 1 || !nested) continue;
     todo[ntodo++] = id;
   }
   DynAnc danc = {0};   /* (every class's ancestors, built at the first path) */

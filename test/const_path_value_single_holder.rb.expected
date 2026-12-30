@@ -1,0 +1,9 @@
+ext
+NE uninitialized constant Oth::Foo
+:a
+"NE uninitialized constant C::Inner"
+"NE uninitialized constant C::Inner"
+"NE uninitialized constant C::Inner"
+"Ext::Foo"
+"NE uninitialized constant Oth::Foo"
+"Ext::Foo"
