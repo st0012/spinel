@@ -4014,6 +4014,14 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/general_array_into_declared_mutated_param.rb:13: a general Array is passed to `addz`'s parameter `a`, declared Array[String], which the method mutates: the argument would be copied into an Array[String], so the mutation would not reach the caller's array. Build the argument as an Array[String], or declare the parameter as Array[untyped].
 spinel: 1 refusal, nothing written
 == test/reject/general_array_into_declared_mutated_param.rb [promote] rc=0
+== test/reject/general_array_kept_by_block_param_of_container.rb [default] rc=1
+spinel: test/reject/general_array_kept_by_block_param_of_container.rb:19: a general Array is passed to `keep`'s parameter `a`, declared Array[String], which the method keeps where it can be changed later: the argument would be copied into an Array[String], so the mutation would not reach the caller's array. Build the argument as an Array[String], or declare the parameter as Array[untyped].
+spinel: 1 refusal, nothing written
+== test/reject/general_array_kept_by_block_param_of_container.rb [promote] rc=0
+== test/reject/general_array_kept_by_keyword_param.rb [default] rc=1
+spinel: test/reject/general_array_kept_by_keyword_param.rb:16: a general Array is passed to `keep`'s parameter `a`, declared Array[String], which the method keeps where it can be changed later: the argument would be copied into an Array[String], so the mutation would not reach the caller's array. Build the argument as an Array[String], or declare the parameter as Array[untyped].
+spinel: 1 refusal, nothing written
+== test/reject/general_array_kept_by_keyword_param.rb [promote] rc=0
 == test/reject/general_array_mutated_through_itself_before_rebind.rb [default] rc=1
 spinel: test/reject/general_array_mutated_through_itself_before_rebind.rb:18: a general Array is passed to `addz`'s parameter `a`, declared Array[String], which the method mutates: the argument would be copied into an Array[String], so the mutation would not reach the caller's array. Build the argument as an Array[String], or declare the parameter as Array[untyped].
 spinel: 1 refusal, nothing written
