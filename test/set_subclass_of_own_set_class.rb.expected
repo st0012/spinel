@@ -1,0 +1,8 @@
+true
+N::Set
+[N::B, N::Set, Object]
+#<P::S: {1}>
+#<P::T: {2}>
+false
+true
+Set[1]

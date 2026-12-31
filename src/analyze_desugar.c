@@ -33631,6 +33631,15 @@ static int ee_body_stmts(NodeTable *nt, int cls) {
 /* CRuby gives a direct subclass of Set the module Set::SubclassCompatible (inspect and to_s print the subclass's
    own name). A run-time include cannot be compiled, so the include is written into the body of each
    `class A < Set` of the program, where the package defines the module. A Class.new(Set) is left as it was. */
+static int *an_build_parent_index(const NodeTable *nt, int n);
+/* Does a class or module of qualified name q stand before node id (the
+   resolver names an unknown `Set` by the scope around it, P::Set, where
+   Ruby finds the top-level one)? */
+static int set_compat_defined_before(const NodeTable *nt, char **qn, const char *q, int id) {
+  for (int m = 0; m < id; m++)
+    if (qn[m] && (class_def_is_class(nt, m) || class_def_is_module(nt, m)) && sp_streq(qn[m], q)) return 1;
+  return 0;
+}
 int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
   NodeTable *nt = (NodeTable *)c->nt;
   int have = 0;
@@ -33648,6 +33657,13 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
   if (!have) return 0;
   int changed = 0;
   int n0 = nt->count;
+  /* (the superclass as Ruby resolves its name from the header: a `Set` the
+     program has defined in a module around it, M::Set, is not the standard
+     Set) */
+  int *parent = an_build_parent_index(nt, n0);
+  char **qs = NULL, **qn = parent ? inh_qualified_names(nt, parent, n0, &qs) : NULL;
+  free(parent);
+  if (!qn || !qs) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
   for (int id = 0; id < n0; id++) {
     if (nt_kind(nt, id) != NK_ClassNode || !class_def_is_class(nt, id) || nt_int(nt, id, "set_compat", 0)) continue;
     int sup = class_def_super(nt, id);
@@ -33656,12 +33672,15 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
     if (sk != NK_ConstantReadNode && sk != NK_ConstantPathNode) continue;
     const char *sn = nt_str(nt, sup, "name");
     if (!sn || !sp_streq(sn, "Set") || (sk == NK_ConstantPathNode && nt_ref(nt, sup, "parent") >= 0)) continue;
+    if (!qs[id] || (!sp_streq(qs[id], "Set") && set_compat_defined_before(nt, qn, qs[id], id))) continue;
     const char *cn = class_def_name(nt, id);
     if (cn && sp_streq(cn, "Set")) continue;
     int body = ee_body_stmts(nt, id);
     if (body < 0) continue;
     SnipFrame sf; memset(&sf, 0, sizeof sf); sf.line = 1;
-    NodeTable *tmp = sp_parse_snippet_in("include SubclassCompatible\n", &sf);
+    /* (from the top level: a SubclassCompatible of a module around the
+       class is another module) */
+    NodeTable *tmp = sp_parse_snippet_in("include ::Set::SubclassCompatible\n", &sf);
     if (!tmp) continue;
     int st = nt_ref(tmp, tmp->root_id, "statements"), tn = 0;
     const int *ts = st >= 0 ? nt_arr(tmp, st, "body", &tn) : NULL;
@@ -33676,6 +33695,8 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
     nt_node_set_int(nt, id, "set_compat", 1);
     changed = 1;
   }
+  for (int i = 0; i < n0; i++) { free(qn[i]); free(qs[i]); }
+  free(qn); free(qs);
   return changed;
 }
 
