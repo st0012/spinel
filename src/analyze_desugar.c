@@ -1231,54 +1231,109 @@ static int json_program_defines_parse(Compiler *c, const NodeTable *nt) {
   }
   return 0;
 }
+/* Is r JSON itself or its singleton class (`JSON`, `::JSON`,
+   `JSON.singleton_class`)? */
+static int json_recv_is_json(const NodeTable *nt, int r) {
+  if (r < 0) return 0;
+  NodeKind rk = nt_kind(nt, r);
+  if (rk == NK_CallNode && nt_name_is(nt, r, SYM_SINGLETON_CLASS) && nt_ref(nt, r, "arguments") < 0)
+    return json_recv_is_json(nt, nt_ref(nt, r, "receiver"));
+  if (rk != NK_ConstantReadNode && !(rk == NK_ConstantPathNode && nt_ref(nt, r, "parent") < 0)) return 0;
+  const char *rn = nt_str(nt, r, "name");
+  return rn && sp_streq(rn, "JSON");
+}
+/* Does node n run with JSON (or its singleton class) as self: inside
+   `module JSON`, `class << JSON` (or `class << self` there), or a block of
+   `JSON.instance_eval` / `JSON.singleton_class.class_eval` and their kin?
+   The nearest class, module or def decides. */
+static int json_scope_is_json(Compiler *c, const NodeTable *nt, int n) {
+  const int *par = comp_parent_map(c);
+  if (!par) return 1;
+  for (int q = par[n], g = 0; q >= 0 && g < 4096; q = par[q], g++) {
+    NodeKind qk = nt_kind(nt, q);
+    if (qk == NK_ModuleNode) return json_recv_is_json(nt, nt_ref(nt, q, "constant_path"));
+    if (qk == NK_SingletonClassNode) {
+      int ex = nt_ref(nt, q, "expression");
+      if (json_recv_is_json(nt, ex)) return 1;
+      if (ex >= 0 && nt_kind(nt, ex) == NK_SelfNode) return json_scope_is_json(c, nt, q);
+      return 0;
+    }
+    if (qk == NK_ClassNode || qk == NK_DefNode) return 0;
+    if (qk == NK_BlockNode) {
+      int call = par[q];
+      const char *cn = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
+      if (cn && (is_class_eval_family(cn) || sp_streq(cn, "instance_eval") || sp_streq(cn, "instance_exec")) &&
+          json_recv_is_json(nt, nt_ref(nt, call, "receiver"))) return 1;
+    }
+  }
+  return 0;
+}
 /* whether the program may give JSON a parse in another way than a def
-   json_program_defines_parse reads: a method made by name
-   (`JSON.define_singleton_method(:parse)`, define_method or alias_method
-   of "parse", `alias parse x`), a `def parse` in a block
-   (`JSON.instance_eval { def parse }`, a `Module.new` body) or on a
-   receiver that is not a constant or self, or a module's `def parse`
-   where the program also has an extend, include or prepend (a module
-   that JSON's singleton class takes: `JSON.singleton_class.prepend(Wrap)`,
-   `JSON.extend(M)`). The json package's own files are left out. */
+   json_program_defines_parse reads, each aimed at JSON itself: a method
+   made by name on JSON (`JSON.define_singleton_method(:parse)`, and
+   define_method or alias_method of "parse" in `class << JSON`, also
+   through send, or by a name known only at run time), `alias parse x`
+   there, a `def parse` in a block of `JSON.instance_eval` and its kin, or
+   a mixin into JSON's singleton class (`JSON.extend(M)`,
+   `JSON.singleton_class.prepend(M)`, `extend` or `module_function` in
+   `module JSON`) where some module defines parse. The json package's own
+   files are left out. Every other program keeps the rename: the package's
+   JSON.parse is no CRuby JSON.parse there (it runs JSON::Parser's Ruby
+   methods, which a program may reopen). */
 static int json_program_may_replace_parse(Compiler *c, const NodeTable *nt) {
   static const char *const makers[] = { "define_singleton_method", "define_method", "alias_method", NULL };
+  static const char *const mixers[] = { "extend", "include", "prepend", "module_function", NULL };
+  static const char *const sends[] = { "send", "__send__", "public_send", NULL };
   int mod_parse = 0, mixin = 0;
-  const int *par = NULL;
   for (int id = 0; id < nt->count; id++) {
     NodeKind k = nt_kind(nt, id);
     if (k != NK_CallNode && k != NK_DefNode && k != NK_AliasMethodNode) continue;
     if (nt_int(nt, id, "node_bi", 0) || json_package_file(nt_file_path(nt, (int)nt_int(nt, id, "node_file", 0)))) continue;
     if (k == NK_AliasMethodNode) {
       const char *nn = an_literal_name(nt, nt_ref(nt, id, "new_name"));
-      if (nn && sp_streq(nn, "parse")) return 1;
+      if (nn && sp_streq(nn, "parse") && json_scope_is_json(c, nt, id)) return 1;
       continue;
     }
     const char *nm = nt_str(nt, id, "name");
     if (!nm) continue;
     if (k == NK_CallNode) {
-      if (sp_streq(nm, "extend") || sp_streq(nm, "include") || sp_streq(nm, "prepend")) { mixin = 1; continue; }
+      int an = 0; const int *av = nt_call_args(nt, id, &an);
+      int a0 = 0;   /* (the made name's place: after the method name of a send) */
+      for (int i = 0; sends[i]; i++)
+        if (sp_streq(nm, sends[i])) {
+          const char *sn = an >= 1 && av ? an_literal_name(nt, av[0]) : NULL;
+          if (!sn) { nm = NULL; break; }
+          nm = sn; a0 = 1;
+        }
+      if (!nm) continue;
+      int r = nt_ref(nt, id, "receiver");
+      int on_json = r >= 0 ? json_recv_is_json(nt, r) :
+                    json_scope_is_json(c, nt, id);
+      if (r >= 0 && nt_kind(nt, r) == NK_SelfNode) on_json = json_scope_is_json(c, nt, id);
+      if (!on_json) continue;
+      for (int i = 0; mixers[i]; i++) if (sp_streq(nm, mixers[i])) mixin = 1;
       for (int i = 0; makers[i]; i++) {
         if (!sp_streq(nm, makers[i])) continue;
-        int an = 0; const int *av = nt_call_args(nt, id, &an);
-        const char *fn = an >= 1 && av ? an_literal_name(nt, av[0]) : NULL;
+        const char *fn = an > a0 && av ? an_literal_name(nt, av[a0]) : NULL;
         /* (a name known only at run time may be "parse") */
         if (!fn || sp_streq(fn, "parse")) return 1;
       }
       continue;
     }
-    if (!sp_streq(nm, "parse")) continue;
-    int r = nt_ref(nt, id, "receiver");
-    if (r >= 0) {
-      NodeKind rk = nt_kind(nt, r);
-      if (rk != NK_SelfNode && !nt_is_const_ref_kind(rk)) return 1;
+    if (!sp_streq(nm, "parse") || nt_ref(nt, id, "receiver") >= 0) continue;
+    if (json_scope_is_json(c, nt, id)) {
+      /* (`module JSON; def parse`: an instance method, JSON's own once a mixin or module_function makes it) */
+      const int *par = comp_parent_map(c);
+      int q = par ? par[id] : -1;
+      while (q >= 0 && nt_kind(nt, q) == NK_StatementsNode) q = par[q];
+      if (q >= 0 && nt_kind(nt, q) == NK_BlockNode) return 1;
+      mod_parse = 1;
       continue;
     }
-    if (!par) par = comp_parent_map(c);
-    if (!par) return 1;
-    int q = par[id];
-    while (q >= 0 && nt_kind(nt, q) != NK_SingletonClassNode && nt_kind(nt, q) != NK_ModuleNode &&
-           nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_DefNode && nt_kind(nt, q) != NK_BlockNode) q = par[q];
-    if (q >= 0 && nt_kind(nt, q) == NK_BlockNode) return 1;
+    const int *par = comp_parent_map(c);
+    int q = par ? par[id] : -1;
+    while (q >= 0 && nt_kind(nt, q) != NK_ModuleNode && nt_kind(nt, q) != NK_ClassNode &&
+           nt_kind(nt, q) != NK_SingletonClassNode && nt_kind(nt, q) != NK_DefNode) q = par[q];
     if (q >= 0 && nt_kind(nt, q) == NK_ModuleNode) mod_parse = 1;
   }
   return mod_parse && mixin;
