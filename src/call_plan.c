@@ -44114,24 +44114,49 @@ static const char *enum_sub_const_name(Compiler *c, int n) {
   if (k == NK_ConstantReadNode) return nt_str(c->nt, n, "name");
   return k == NK_ConstantPathNode ? const_path_builtin_name(c, n) : NULL;
 }
+/* The names of the program's constants that may hold one of those
+   classes or modules: a write of one, `E = Enumerable`, or of such a
+   constant, `F = E`, wherever it stands (a constant written twice may
+   hold either value). */
+static void enum_sub_alias_names(Compiler *c, ANameHash *out) {
+  const NodeTable *nt = c->nt;
+  for (int changed = 1, round = 0; changed && round < 64; round++) {
+    changed = 0;
+    NT_FOREACH_KIND(nt, NK_ConstantWriteNode, id) {
+      const char *nm = nt_str(nt, id, "name");
+      int v = nt_ref(nt, id, "value");
+      const char *vn = v >= 0 ? enum_sub_const_name(c, v) : NULL;
+      if (!nm || !vn || anh_has(out, nm) || (!enum_sub_edit_name(vn) && !anh_has(out, vn))) continue;
+      anh_add(out, nm);
+      changed = 1;
+    }
+  }
+}
+static int enum_sub_edit_ref(Compiler *c, const ANameHash *alias, int n) {
+  const char *nm = enum_sub_const_name(c, n);
+  return enum_sub_edit_name(nm) || (nm && anh_has(alias, nm));
+}
 int cplan_enum_subs_edited(Compiler *c) {
   const NodeTable *nt = c->nt;
   static const Compiler *memo_c; static int memo_n = -1, memo_v; static unsigned memo_ver;
   if (memo_c == c && memo_n == nt->count && memo_ver == nt->version) return memo_v;
   int v = 0;
+  ANameHash alias; memset(&alias, 0, sizeof alias);
+  enum_sub_alias_names(c, &alias);
   for (int id = 0; id < nt->count && !v; id++) {
     NodeKind k = nt_kind(nt, id);
     if (nt_int(nt, id, "node_bi", 0)) continue;   /* (builtins/'s own reopenings are CRuby's) */
-    if (k == NK_ClassNode || k == NK_ModuleNode) v = enum_sub_edit_name(enum_sub_const_name(c, nt_ref(nt, id, "constant_path")));
+    if (k == NK_ClassNode || k == NK_ModuleNode) v = enum_sub_edit_ref(c, &alias, nt_ref(nt, id, "constant_path"));
     else if (k == NK_CallNode) {
       int r = nt_ref(nt, id, "receiver");
       const char *m = nt_str(nt, id, "name");
-      if (r < 0 || !m || !enum_sub_edit_name(enum_sub_const_name(c, r))) continue;
+      if (r < 0 || !m || !enum_sub_edit_ref(c, &alias, r)) continue;
       v = is_mixin_call(m) || is_method_removal_name(m) || is_define_method_name(m) ||
           is_alias_method_name(m) || visibility_of_name(m) || class_method_vis_of_name(m) == BVIS_PRIVATE ||
           is_eval_exec_family(m) || is_send_family(m) || is_attr_name(m);
     }
   }
+  anh_free(&alias);
   memo_c = c; memo_n = nt->count; memo_ver = nt->version; memo_v = v;
   return v;
 }
