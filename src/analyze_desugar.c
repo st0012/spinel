@@ -33632,12 +33632,27 @@ static int ee_body_stmts(NodeTable *nt, int cls) {
    own name). A run-time include cannot be compiled, so the include is written into the body of each
    `class A < Set` of the program, where the package defines the module. A Class.new(Set) is left as it was. */
 static int *an_build_parent_index(const NodeTable *nt, int n);
-/* Does a class or module of qualified name q stand before node id (the
-   resolver names an unknown `Set` by the scope around it, P::Set, where
-   Ruby finds the top-level one)? */
-static int set_compat_defined_before(const NodeTable *nt, char **qn, const char *q, int id) {
-  for (int m = 0; m < id; m++)
-    if (qn[m] && (class_def_is_class(nt, m) || class_def_is_module(nt, m)) && sp_streq(qn[m], q)) return 1;
+/* Is the superclass the header of class node id names as `Set` a class
+   other than the standard Set, by qs, its name as Ruby resolves it there:
+   a name of another class (`Set = Array` in a module around it), or a
+   Set the program has defined before in a module around it
+   (M::Set) with no superclass of its own. Unsure (no name; a Set under
+   another superclass, `class M::Set < ::Set`) counts as the standard Set,
+   as before. */
+static int set_compat_other_set(const NodeTable *nt, const int *parent, char **qn, const char *qs, int id) {
+  if (!qs || sp_streq(qs, "Set")) return 0;
+  size_t l = strlen(qs);
+  if (l < 5 || strcmp(qs + l - 5, "::Set") != 0) return 1;
+  for (int m = 0; m < id; m++) {
+    if (qn[m] && (class_def_is_class(nt, m) || class_def_is_module(nt, m)) && sp_streq(qn[m], qs))
+      return class_def_is_module(nt, m) || class_def_super(nt, m) < 0;
+    /* (`Set = Array` written in the module: a constant of another class) */
+    if (nt_kind(nt, m) == NK_ConstantWriteNode && nt_str(nt, m, "name") && sp_streq(nt_str(nt, m, "name"), "Set")) {
+      int sc = parent[m];
+      while (sc >= 0 && !class_def_is_class(nt, sc) && !class_def_is_module(nt, sc)) sc = parent[sc];
+      if (sc >= 0 && qn[sc] && strlen(qn[sc]) == l - 5 && strncmp(qn[sc], qs, l - 5) == 0) return 1;
+    }
+  }
   return 0;
 }
 int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
@@ -33660,10 +33675,8 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
   /* (the superclass as Ruby resolves its name from the header: a `Set` the
      program has defined in a module around it, M::Set, is not the standard
      Set) */
-  int *parent = an_build_parent_index(nt, n0);
-  char **qs = NULL, **qn = parent ? inh_qualified_names(nt, parent, n0, &qs) : NULL;
-  free(parent);
-  if (!qn || !qs) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  char **qs = NULL, **qn = NULL;   /* (made at the first `< Set`) */
+  int *parent = NULL;
   for (int id = 0; id < n0; id++) {
     if (nt_kind(nt, id) != NK_ClassNode || !class_def_is_class(nt, id) || nt_int(nt, id, "set_compat", 0)) continue;
     int sup = class_def_super(nt, id);
@@ -33672,7 +33685,12 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
     if (sk != NK_ConstantReadNode && sk != NK_ConstantPathNode) continue;
     const char *sn = nt_str(nt, sup, "name");
     if (!sn || !sp_streq(sn, "Set") || (sk == NK_ConstantPathNode && nt_ref(nt, sup, "parent") >= 0)) continue;
-    if (!qs[id] || (!sp_streq(qs[id], "Set") && set_compat_defined_before(nt, qn, qs[id], id))) continue;
+    if (!qn) {
+      parent = an_build_parent_index(nt, n0);
+      qn = parent ? inh_qualified_names(nt, parent, n0, &qs) : NULL;
+      if (!qn || !qs) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    }
+    if (set_compat_other_set(nt, parent, qn, qs[id], id)) continue;
     const char *cn = class_def_name(nt, id);
     if (cn && sp_streq(cn, "Set")) continue;
     int body = ee_body_stmts(nt, id);
@@ -33695,8 +33713,8 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
     nt_node_set_int(nt, id, "set_compat", 1);
     changed = 1;
   }
-  for (int i = 0; i < n0; i++) { free(qn[i]); free(qs[i]); }
-  free(qn); free(qs);
+  if (qn) { for (int i = 0; i < n0; i++) { free(qn[i]); free(qs[i]); } free(qn); free(qs); }
+  free(parent);
   return changed;
 }
 

@@ -6,3 +6,7 @@ N::Set
 false
 true
 Set[1]
+#<Bar::B: {1}>
+[Bar::B, Set::SubclassCompatible, Set]
+#<Mx::D: {3}>
+[Q::B, Array, Enumerable]

@@ -39,3 +39,21 @@ end
 p P::S.new([1]), P::T.new([2])
 p P::S.ancestors.include?(P::SubclassCompatible), P::S.ancestors.size > Set.ancestors.size
 p Set[1]
+
+# a subclass of the standard Set in a class with a superclass, and one of
+# a module's own Set that is a Set subclass itself, keep Set's module
+class Foo; end
+class Bar < Foo
+  class B < Set; end
+end
+p Bar::B.new([1]), Bar::B.ancestors.take(3)
+module Mx; class Set < ::Set; end; end
+module Mx; class D < Set; end; end
+p Mx::D.new([3])
+
+# a module's Set that names another class gets none
+module Q
+  Set = Array
+  class B < Set; end
+end
+p Q::B.ancestors.take(3)
