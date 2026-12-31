@@ -15,3 +15,10 @@ not a Hash: NoMethodError: undefined method 'fetch' for an instance of Fake
 a Class as options: NoMethodError: undefined method 'fetch' for class ClassOpts
 object_class from a non-Hash: NoMethodError: undefined method '[]=' for an instance of OnlyRead
 decimal_class not a class: [1.5]
+max_nesting answers to_int: JSON::NestingError: nesting of 3 is too deep
+decimal_class a BasicObject: [1]
+own fetch of a Hash subclass: "made"
+true
+:fetch
+own fetch create_additions false
+own fetch of a non-Hash: TypeError: wrong argument type FetchOpts (expected Hash)

@@ -83,7 +83,6 @@ module JSON
   # 2.15.2's), for the libraries that read it to choose a code path.
   VERSION = "2.18.0"
 
-  PARSE_NONE = 0 # :nodoc:
   PARSE_DUPLICATES = 1 # :nodoc:
   PARSE_NAN = 2 # :nodoc:
   PARSE_TRAILING = 4 # :nodoc:
@@ -119,15 +118,16 @@ module JSON
       on_load = opts[:on_load]
       object_class = opts[:object_class] if opts[:object_class]
       array_class = opts[:array_class] if opts[:array_class]
-      # (json stores its on_load proc in a copy of the options here)
-      __opts_method(opts, :[]=) if __opts_hash(opts) == 0 && !opts.respond_to?(:[]=)
+      # (json stores its on_load proc in a copy of the options here: a
+      # Hash takes it, any other object gets its own dup and []=)
+      opts.dup[:on_load] = on_load if __opts_hash(opts) == 0
       prepared = true
     end
-    # (Hash#fetch with a default: the entry the Hash holds, else false; any
-    # other object gets the C parser's TypeError below, past a fetch of its
-    # own, which json would call first)
-    __opts_method(opts, :fetch) if __opts_hash(opts) == 0 && !opts.respond_to?(:fetch)
-    if (__opt_has(opts, :create_additions) != 0 ? __opt(opts, :create_additions) : false) != false
+    # (json calls fetch with a default, as Hash#fetch: the entry the Hash
+    # holds, else false; an object of another class gets its own fetch.
+    # A plain opts.fetch call here would count as a call of each program
+    # method named fetch, so the method is taken as an object.)
+    if __opts_fetch(opts).call(:create_additions, false) != false
       if opts[:symbolize_names]
         raise ArgumentError, "options :symbolize_names and :create_additions cannot be  used in conjunction"
       end
@@ -140,22 +140,22 @@ module JSON
     if __opts_hash(opts) == 0
       raise TypeError, "wrong argument type #{opts.class} (expected Hash)"
     end
-    max_nesting = __opt_has(opts, :max_nesting) != 0 ? __nesting(__opt(opts, :max_nesting)) : DEFAULT_MAX_NESTING
+    max_nesting = __opt_has(opts, :max_nesting) != 0 ? __nesting((__opt_has(opts, :max_nesting) != 0 ? opts[:max_nesting] : nil)) : DEFAULT_MAX_NESTING
     flags = PARSE_DUPLICATES
-    flags = PARSE_NONE if __opt_has(opts, :allow_duplicate_key) != 0 && !__opt(opts, :allow_duplicate_key)
-    flags |= PARSE_NAN if __opt(opts, :allow_nan)
-    flags |= PARSE_TRAILING if __opt(opts, :allow_trailing_comma)
-    flags |= PARSE_CONTROL if __opt(opts, :allow_control_characters)
-    flags |= PARSE_SYMBOLIZE if __opt(opts, :symbolize_names)
-    freeze = __opt(opts, :freeze) ? true : false
-    on_load = __opt(opts, :on_load) unless prepared
+    flags = 0 if __opt_has(opts, :allow_duplicate_key) != 0 && !(__opt_has(opts, :allow_duplicate_key) != 0 ? opts[:allow_duplicate_key] : nil)
+    flags |= PARSE_NAN if (__opt_has(opts, :allow_nan) != 0 ? opts[:allow_nan] : nil)
+    flags |= PARSE_TRAILING if (__opt_has(opts, :allow_trailing_comma) != 0 ? opts[:allow_trailing_comma] : nil)
+    flags |= PARSE_CONTROL if (__opt_has(opts, :allow_control_characters) != 0 ? opts[:allow_control_characters] : nil)
+    flags |= PARSE_SYMBOLIZE if (__opt_has(opts, :symbolize_names) != 0 ? opts[:symbolize_names] : nil)
+    freeze = (__opt_has(opts, :freeze) != 0 ? opts[:freeze] : nil) ? true : false
+    on_load = (__opt_has(opts, :on_load) != 0 ? opts[:on_load] : nil) unless prepared
     # (the entry the Hash holds, read through [] so that the analysis sees
     # which classes the value may be: Loader#__decimal asks it)
     dc = __opt_has(opts, :decimal_class) != 0 ? opts[:decimal_class] : nil
     dc = nil if dc == Float
     # (json's C parser takes a decimal_class that answers try_convert or
     # new, or a class, and leaves any other value out)
-    dc = nil if dc && !(dc.is_a?(Class) || dc.respond_to?(:try_convert) || dc.respond_to?(:new))
+    dc = nil if dc && Kernel === dc && !(Class === dc || dc.respond_to?(:try_convert) || dc.respond_to?(:new))
     flags |= PARSE_DECIMAL if dc
     object_class = nil if object_class == Hash
     array_class = nil if array_class == Array
@@ -199,14 +199,21 @@ module JSON
     __parse(src, max_nesting, flags)
   end
 
-  # json's NoMethodError for options that lack a method it calls
-  def self.__opts_method(opts, name) # :nodoc:
-    what = if opts == true || opts == false then opts.to_s
-           elsif opts.is_a?(Class) then "class #{opts}"
-           elsif opts.is_a?(Module) then "module #{opts}"
-           else "an instance of #{opts.class}"
+  # the options' fetch method, or the NoMethodError a call of it raises
+  def self.__opts_fetch(opts) # :nodoc:
+    opts.method(:fetch)
+  rescue NameError => e
+    # (the message a call of fetch gives, made with no call of a method
+    # the options' class may define)
+    k = e.message[/ for class '(.*)'\z/m, 1]
+    raise NoMethodError.new(e.message, :fetch, receiver: opts) unless k
+    what = if true.equal?(opts) then "true"
+           elsif false.equal?(opts) then "false"
+           elsif Class === opts then "class #{k.sub(/\A#<Class:(.*)>\z/m, '\\1')}"
+           elsif Module === opts then "module #{Module.instance_method(:to_s).bind_call(opts)}"
+           else "an instance of #{k}"
            end
-    raise NoMethodError.new("undefined method '#{name}' for #{what}", name)
+    raise NoMethodError.new("undefined method 'fetch' for #{what}", :fetch, receiver: opts)
   end
 
   # the source as StringValue reads it
@@ -290,17 +297,17 @@ module JSON
       # (the options json's C parser reads take only the entries the Hash
       # holds, as JSON.parse reads them)
       raise TypeError, "wrong argument type #{opts.class} (expected Hash)" if JSON.__opts_hash(opts) == 0
-      @max_nesting = JSON.__nesting(JSON.__opt(opts, :max_nesting)) if JSON.__opt_has(opts, :max_nesting) != 0
-      __flag(PARSE_DUPLICATES, JSON.__opt(opts, :allow_duplicate_key)) if JSON.__opt_has(opts, :allow_duplicate_key) != 0
-      __flag(PARSE_NAN, JSON.__opt(opts, :allow_nan))
-      __flag(PARSE_TRAILING, JSON.__opt(opts, :allow_trailing_comma))
-      __flag(PARSE_CONTROL, JSON.__opt(opts, :allow_control_characters))
-      __flag(PARSE_SYMBOLIZE, JSON.__opt(opts, :symbolize_names))
+      @max_nesting = JSON.__nesting((JSON.__opt_has(opts, :max_nesting) != 0 ? opts[:max_nesting] : nil)) if JSON.__opt_has(opts, :max_nesting) != 0
+      __flag(PARSE_DUPLICATES, (JSON.__opt_has(opts, :allow_duplicate_key) != 0 ? opts[:allow_duplicate_key] : nil)) if JSON.__opt_has(opts, :allow_duplicate_key) != 0
+      __flag(PARSE_NAN, (JSON.__opt_has(opts, :allow_nan) != 0 ? opts[:allow_nan] : nil))
+      __flag(PARSE_TRAILING, (JSON.__opt_has(opts, :allow_trailing_comma) != 0 ? opts[:allow_trailing_comma] : nil))
+      __flag(PARSE_CONTROL, (JSON.__opt_has(opts, :allow_control_characters) != 0 ? opts[:allow_control_characters] : nil))
+      __flag(PARSE_SYMBOLIZE, (JSON.__opt_has(opts, :symbolize_names) != 0 ? opts[:symbolize_names] : nil))
       # (the entry the Hash holds, read through [] so that the analysis
       # sees which classes the value may be: Loader#__decimal asks it)
       dc = JSON.__opt_has(opts, :decimal_class) != 0 ? opts[:decimal_class] : nil
       dc = nil if dc == Float
-      dc = nil if dc && !(dc.is_a?(Class) || dc.respond_to?(:try_convert) || dc.respond_to?(:new))
+      dc = nil if dc && Kernel === dc && !(Class === dc || dc.respond_to?(:try_convert) || dc.respond_to?(:new))
       @decimal = dc ? true : false
       __flag(PARSE_DECIMAL, @decimal)
       object_class = opts[:object_class]
@@ -313,8 +320,8 @@ module JSON
       if additions && opts[:symbolize_names]
         raise ArgumentError, "options :symbolize_names and :create_additions cannot be  used in conjunction"
       end
-      on_load = JSON.__opt(opts, :on_load)
-      @freeze = JSON.__opt(opts, :freeze) ? true : false
+      on_load = (JSON.__opt_has(opts, :on_load) != 0 ? opts[:on_load] : nil)
+      @freeze = (JSON.__opt_has(opts, :freeze) != 0 ? opts[:freeze] : nil) ? true : false
       if object_class || array_class || additions || on_load || dc || @freeze
         @loader = Loader.new(object_class, array_class, additions, opts[:match_string], on_load)
         @loader.decimal_class = dc if dc

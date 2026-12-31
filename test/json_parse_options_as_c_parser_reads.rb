@@ -65,3 +65,37 @@ end
 show "object_class from a non-Hash", "[1]", OnlyRead.new
 
 show "decimal_class not a class", "[1.5]", {decimal_class: 5}
+
+class Depth
+  def to_int = 2
+end
+show "max_nesting answers to_int", "[[[1]]]", {max_nesting: Depth.new, object_class: Hash}
+
+class Bare < BasicObject; end
+show "decimal_class a BasicObject", "[1]", {decimal_class: Bare.new}
+
+class Marker
+  def self.json_create(h) = "made"
+end
+class AdditionsOpts < Hash
+  def fetch(k, *d) = k == :create_additions || super
+end
+show "own fetch of a Hash subclass", '{"json_class":"Marker"}', AdditionsOpts.new
+
+class Quiet
+  def [](k) = nil
+  def ==(o) = (puts "own == ran"; false)
+  def respond_to?(m, p = false) = (puts "own respond_to? ran"; super)
+end
+q = Quiet.new
+begin
+  JSON.parse("[1]", q)
+rescue NoMethodError => e
+  p e.receiver.equal?(q), e.name
+end
+
+class FetchOpts
+  def [](k) = nil
+  def fetch(k, d) = (puts "own fetch #{k} #{d}"; d)
+end
+show "own fetch of a non-Hash", "[1]", FetchOpts.new
