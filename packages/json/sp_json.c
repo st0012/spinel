@@ -2134,3 +2134,32 @@ const char *sp_json_float_text(double d, sp_int allow_nan) {
   return sp_json_scalar_o(sp_box_float(d), allow_nan != 0);
 }
 
+
+/* JSON.parse's options, read as json's C parser reads them
+   (parser_config_init walks the entries with rb_hash_foreach): only the
+   entries the Hash holds count, so a default value or a default proc
+   gives nothing, and no method of the program's own runs. `key` is a
+   Symbol. sp_json_opts_hash answers 1 for a Hash, 0 for anything else. */
+sp_int sp_json_opts_hash(sp_RbVal h) {
+  return sp_json_kind_fn && sp_json_kind_fn(h) == 2;
+}
+static int sp_json_opt_find(sp_RbVal h, sp_RbVal key, sp_RbVal *out) {
+  if (key.tag != SP_TAG_SYM || !sp_json_opts_hash(h) || !sp_json_len_fn || !sp_json_hpair_fn) return 0;
+  SP_GC_ROOT_RBVAL(h);
+  sp_RbVal k = sp_box_nil(), val = sp_box_nil();
+  SP_GC_ROOT_RBVAL(k);
+  SP_GC_ROOT_RBVAL(val);
+  for (sp_int i = 0, n = sp_json_len_fn(h); i < n; i++) {
+    sp_json_hpair_fn(h, i, &k, &val);
+    if (k.tag == SP_TAG_SYM && k.v.i == key.v.i) { *out = val; return 1; }
+  }
+  return 0;
+}
+sp_int sp_json_opt_has(sp_RbVal h, sp_RbVal key) {
+  sp_RbVal v;
+  return sp_json_opt_find(h, key, &v);
+}
+sp_RbVal sp_json_opt(sp_RbVal h, sp_RbVal key) {
+  sp_RbVal v = sp_box_nil();
+  return sp_json_opt_find(h, key, &v) ? v : sp_box_nil();
+}

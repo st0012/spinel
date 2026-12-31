@@ -1,0 +1,14 @@
+symbolize: {a: [1]}
+nan: [NaN]
+default proc symbolize: {"a" => 1}
+default proc object_class: Point{"a" => 1}
+default proc on_load: [1]
+String key: {"a" => 1}
+max_nesting: JSON::NestingError: nesting of 3 is too deep
+max_nesting nil: [[[1]]]
+duplicate key: JSON::ParserError: duplicate key "a" at line 1 column 1
+object_class: Point{"a" => 1}
+on_load: [10, {"a" => 20}]
+additions with symbolize: ArgumentError: options :symbolize_names and :create_additions cannot be  used in conjunction
+Array options: TypeError: no implicit conversion of Symbol into Integer
+not a Hash: NoMethodError: undefined method 'fetch' for an instance of Fake

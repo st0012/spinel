@@ -22,6 +22,9 @@ module JSON
   native_func :__user_json, [:any, :any, :int], :any, "sp_json_user_text"
   native_func :__user_to_s, [:any], :any, "sp_json_user_to_s"
   native_func :__user_call, [:any, :any, :int], :any, "sp_json_user_call"
+  native_func :__opts_hash, [:any], :int, "sp_json_opts_hash"
+  native_func :__opt_has, [:any, :any], :int, "sp_json_opt_has"
+  native_func :__opt, [:any, :any], :any, "sp_json_opt"
 
   # JSON.dump(obj[, io][, limit]), as CRuby's: an Integer second argument is
   # the nesting limit (past it, ArgumentError "exceed depth limit"), an IO
@@ -80,6 +83,7 @@ module JSON
   # 2.15.2's), for the libraries that read it to choose a code path.
   VERSION = "2.18.0"
 
+  PARSE_NONE = 0 # :nodoc:
   PARSE_DUPLICATES = 1 # :nodoc:
   PARSE_NAN = 2 # :nodoc:
   PARSE_TRAILING = 4 # :nodoc:
@@ -88,9 +92,76 @@ module JSON
   PARSE_DECIMAL = 32 # :nodoc:
   DEFAULT_MAX_NESTING = 100 # :nodoc:
 
+  # As json's: ParserOptions.prepare reads object_class and array_class
+  # (and, with those, on_load and symbolize_names) through Hash#[], so a
+  # default proc can give them, and create_additions as Hash#fetch does.
+  # The C parser then takes the other options from the entries the Hash
+  # holds (__opt, __opt_has), so a default proc gives them nothing. No
+  # method of JSON::Parser runs. (json's prepare reads from a copy of the
+  # Hash; this reads the Hash itself, as nothing is stored in it.)
   def self.parse(source, opts = nil)
     return __parse(source, DEFAULT_MAX_NESTING, PARSE_DUPLICATES) if opts.nil? && source.is_a?(String)
-    Parser.new(source, opts).parse
+    # (on JSON by name: spinel's bind_call of an UnboundMethod,
+    # `JSON.method(:parse).unbind.bind_call(JSON, s)`, does not take a
+    # method that makes a call with no receiver, a raise too)
+    JSON.__parse_opts(source, opts)
+  end
+
+  def self.__parse_opts(source, opts) # :nodoc:
+    return __parse(__string(source), DEFAULT_MAX_NESTING, PARSE_DUPLICATES) if opts.nil?
+    object_class = nil
+    array_class = nil
+    additions = false
+    match_string = nil
+    prepared = false
+    on_load = nil
+    if opts[:object_class] || opts[:array_class]
+      on_load = opts[:on_load]
+      object_class = opts[:object_class] if opts[:object_class]
+      array_class = opts[:array_class] if opts[:array_class]
+      prepared = true
+    end
+    # (Hash#fetch with a default: the entry the Hash holds, else false; any
+    # other object gets the C parser's TypeError below, past a fetch of its
+    # own, which json would call first)
+    if __opts_hash(opts) == 0 && !opts.respond_to?(:fetch)
+      what = opts == true || opts == false ? opts.to_s : "an instance of #{opts.class}"
+      raise NoMethodError, "undefined method 'fetch' for #{what}"
+    end
+    if (__opt_has(opts, :create_additions) != 0 ? __opt(opts, :create_additions) : false) != false
+      if opts[:symbolize_names]
+        raise ArgumentError, "options :symbolize_names and :create_additions cannot be  used in conjunction"
+      end
+      on_load = opts[:on_load] unless prepared
+      match_string = opts[:match_string]
+      additions = true
+      prepared = true
+    end
+    src = __string(source)
+    if __opts_hash(opts) == 0
+      raise TypeError, "wrong argument type #{opts.class} (expected Hash)"
+    end
+    max_nesting = __opt_has(opts, :max_nesting) != 0 ? __nesting(__opt(opts, :max_nesting)) : DEFAULT_MAX_NESTING
+    flags = PARSE_DUPLICATES
+    flags = PARSE_NONE if __opt_has(opts, :allow_duplicate_key) != 0 && !__opt(opts, :allow_duplicate_key)
+    flags |= PARSE_NAN if __opt(opts, :allow_nan)
+    flags |= PARSE_TRAILING if __opt(opts, :allow_trailing_comma)
+    flags |= PARSE_CONTROL if __opt(opts, :allow_control_characters)
+    flags |= PARSE_SYMBOLIZE if __opt(opts, :symbolize_names)
+    freeze = __opt(opts, :freeze) ? true : false
+    on_load = __opt(opts, :on_load) unless prepared
+    dc = __opt(opts, :decimal_class)
+    dc = nil if dc == Float
+    flags |= PARSE_DECIMAL if dc
+    object_class = nil if object_class == Hash
+    array_class = nil if array_class == Array
+    tree = __parse(src, max_nesting, flags)
+    return tree unless object_class || array_class || additions || on_load || dc || freeze
+    loader = Loader.new(object_class, array_class, additions, match_string, on_load)
+    loader.decimal_class = dc if dc
+    loader.freeze_values = true if freeze
+    return loader.__with_decimals(tree[1]) { loader.walk(tree[0]) } if dc
+    loader.walk(tree)
   end
 
   # JSON.parse with no options, or with only options the C parser takes as
