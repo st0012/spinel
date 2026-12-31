@@ -88,9 +88,28 @@ module JSON
   PARSE_DECIMAL = 32 # :nodoc:
   DEFAULT_MAX_NESTING = 100 # :nodoc:
 
-  def self.parse(source, opts = nil)
+  def self.parse(source, opts = nil) = __parse_entry(source, opts)
+
+  # JSON.parse's own body, which JSON#parse (the module function copy)
+  # shares. CRuby's JSON.parse is C and runs no Ruby method of
+  # JSON::Parser, so a program that reopens Parser does not change it:
+  # options the C core reads as flags (the Symbol keys that no Loader
+  # needs, as desugar_json_parse_core takes them) go to the core, and only
+  # the others build a Parser.
+  def self.__parse_entry(source, opts) # :nodoc:
     return __parse(source, DEFAULT_MAX_NESTING, PARSE_DUPLICATES) if opts.nil? && source.is_a?(String)
+    return __parse_core(source, opts) if opts.nil? || __core_opts?(opts)
     Parser.new(source, opts).parse
+  end
+
+  # (the options desugar_json_parse_core leaves out of the core: each
+  # needs the Loader)
+  LOADER_OPTS = [:object_class, :array_class, :create_additions, :on_load, :decimal_class, :match_string, :freeze].freeze # :nodoc:
+
+  def self.__core_opts?(opts) # :nodoc:
+    return false unless opts.instance_of?(Hash)
+    opts.each_key { |k| return false if !k.is_a?(Symbol) || LOADER_OPTS.include?(k) }
+    true
   end
 
   # JSON.parse with no options, or with only options the C parser takes as
@@ -1031,9 +1050,11 @@ module JSON
   # json's module functions: JSON.parse and the rest are also private
   # methods of whatever includes JSON (ruby/json's tests `include JSON` and
   # call a bare parse). Each forwards to the module method, whose body calls
-  # the package's own helpers on JSON.
+  # the package's own helpers on JSON. (parse goes to JSON.parse's body, as
+  # CRuby's copy is the C function: a program's own JSON.parse, or
+  # `module_function :parse` that copies this one back, does not reach it.)
   def dump(obj, io = nil, limit = nil, kwargs = nil) = JSON.dump(obj, io, limit, kwargs)
-  def parse(source, opts = nil) = JSON.parse(source, opts)
+  def parse(source, opts = nil) = JSON.__parse_entry(source, opts)
   def parse!(source, opts = nil) = JSON.parse!(source, opts)
   def load_file(path, opts = nil) = JSON.load_file(path, opts)
   def load_file!(path, opts = nil) = JSON.load_file!(path, opts)

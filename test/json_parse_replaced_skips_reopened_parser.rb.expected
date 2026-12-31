@@ -1,0 +1,5 @@
+[1]
+{a: [1]}
+JSON::NestingError
+[1, 2]
+{b: 2}
