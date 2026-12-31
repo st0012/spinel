@@ -77,10 +77,24 @@ show "decimal_class a BasicObject", "[1]", {decimal_class: Bare.new}
 class Marker
   def self.json_create(h) = "made"
 end
-class AdditionsOpts < Hash
-  def fetch(k, *d) = k == :create_additions || super
+class MethodOpts < Hash
+  def method(n) = ->(*a) { true }
 end
-show "own fetch of a Hash subclass", '{"json_class":"Marker"}', AdditionsOpts.new
+mo = MethodOpts.new
+mo[:symbolize_names] = true
+show "own method of a Hash subclass", '{"json_class":"Marker"}', mo
+
+class Sink
+  def initialize(h) = @h = h
+  def []=(k, v)
+    @h[k] = v
+  end
+  def call(k, v)
+    @h[k] = v
+  end
+end
+Sink.new({}).call(:a, 1)
+show "own []= and call beside", '{"a":1}', {object_class: Hash}
 
 class Quiet
   def [](k) = nil

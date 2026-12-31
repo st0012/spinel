@@ -17,7 +17,8 @@ object_class from a non-Hash: NoMethodError: undefined method '[]=' for an insta
 decimal_class not a class: [1.5]
 max_nesting answers to_int: JSON::NestingError: nesting of 3 is too deep
 decimal_class a BasicObject: [1]
-own fetch of a Hash subclass: "made"
+own method of a Hash subclass: {json_class: "Marker"}
+own []= and call beside: {"a" => 1}
 true
 :fetch
 own fetch create_additions false

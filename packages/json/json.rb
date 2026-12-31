@@ -123,11 +123,17 @@ module JSON
       opts.dup[:on_load] = on_load if __opts_hash(opts) == 0
       prepared = true
     end
-    # (json calls fetch with a default, as Hash#fetch: the entry the Hash
-    # holds, else false; an object of another class gets its own fetch.
-    # A plain opts.fetch call here would count as a call of each program
-    # method named fetch, so the method is taken as an object.)
-    if __opts_fetch(opts).call(:create_additions, false) != false
+    # (json calls fetch with a default: for a Hash, the entry it holds,
+    # else false, which key? and [] give a Hash subclass's own methods
+    # too; an object of another class gets its own fetch. A plain
+    # opts.fetch call here would count as a call of each program method
+    # named fetch, so that method is taken as an object.)
+    additions_opt = if __opts_hash(opts) != 0
+                      opts.key?(:create_additions) ? opts[:create_additions] : false
+                    else
+                      __opts_fetch(opts).call(:create_additions, false)
+                    end
+    if additions_opt != false
       if opts[:symbolize_names]
         raise ArgumentError, "options :symbolize_names and :create_additions cannot be  used in conjunction"
       end
@@ -155,7 +161,8 @@ module JSON
     dc = nil if dc == Float
     # (json's C parser takes a decimal_class that answers try_convert or
     # new, or a class, and leaves any other value out)
-    dc = nil if dc && Kernel === dc && !(Class === dc || dc.respond_to?(:try_convert) || dc.respond_to?(:new))
+    dc_try = dc && Kernel === dc ? dc.respond_to?(:try_convert) : nil
+    dc = nil if dc_try == false && !dc.respond_to?(:new) && !(Class === dc)
     flags |= PARSE_DECIMAL if dc
     object_class = nil if object_class == Hash
     array_class = nil if array_class == Array
@@ -163,6 +170,7 @@ module JSON
     return tree unless object_class || array_class || additions || on_load || dc || freeze
     loader = Loader.new(object_class, array_class, additions, match_string, on_load)
     loader.decimal_class = dc if dc
+    loader.decimal_try = dc_try if dc
     loader.freeze_values = true if freeze
     return loader.__with_decimals(tree[1]) { loader.walk(tree[0]) } if dc
     loader.walk(tree)
@@ -209,8 +217,8 @@ module JSON
     raise NoMethodError.new(e.message, :fetch, receiver: opts) unless k
     what = if true.equal?(opts) then "true"
            elsif false.equal?(opts) then "false"
-           elsif Class === opts then "class #{k.sub(/\A#<Class:(.*)>\z/m, '\\1')}"
-           elsif Module === opts then "module #{Module.instance_method(:to_s).bind_call(opts)}"
+           elsif Class === opts then "class #{opts.name}"
+           elsif Module === opts then "module #{opts.name}"
            else "an instance of #{k}"
            end
     raise NoMethodError.new("undefined method 'fetch' for #{what}", :fetch, receiver: opts)
@@ -307,7 +315,8 @@ module JSON
       # sees which classes the value may be: Loader#__decimal asks it)
       dc = JSON.__opt_has(opts, :decimal_class) != 0 ? opts[:decimal_class] : nil
       dc = nil if dc == Float
-      dc = nil if dc && Kernel === dc && !(Class === dc || dc.respond_to?(:try_convert) || dc.respond_to?(:new))
+      dc_try = dc && Kernel === dc ? dc.respond_to?(:try_convert) : nil
+      dc = nil if dc_try == false && !dc.respond_to?(:new) && !(Class === dc)
       @decimal = dc ? true : false
       __flag(PARSE_DECIMAL, @decimal)
       object_class = opts[:object_class]
@@ -325,6 +334,7 @@ module JSON
       if object_class || array_class || additions || on_load || dc || @freeze
         @loader = Loader.new(object_class, array_class, additions, opts[:match_string], on_load)
         @loader.decimal_class = dc if dc
+        @loader.decimal_try = dc_try if dc
         @loader.freeze_values = true if @freeze
       end
     end
@@ -385,7 +395,7 @@ module JSON
       call(v)
     end
 
-    attr_writer :decimal_class, :freeze_values
+    attr_writer :decimal_class, :decimal_try, :freeze_values
 
     # the floats' texts the C parser listed, as a set by identity (their
     # object ids, alive for the walk in the parsed tree): a JSON string that
@@ -443,7 +453,10 @@ module JSON
       ds = @decimals
       return v unless ds && ds.key?(v.object_id)
       dc = @decimal_class
-      return dc.try_convert(v) if dc.respond_to?(:try_convert)
+      # (json asks try_convert once, as it reads the options)
+      try = @decimal_try
+      try = dc.respond_to?(:try_convert) if try.nil?
+      return dc.try_convert(v) if try
       # BigDecimal has no new: Kernel#BigDecimal, as json resolves it by name
       return BigDecimal(v) if defined?(BigDecimal) && dc == BigDecimal
       # (respond_to?(:new) on a class held in a variable answers false in
