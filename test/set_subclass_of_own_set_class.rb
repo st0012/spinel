@@ -51,9 +51,22 @@ module Mx; class Set < ::Set; end; end
 module Mx; class D < Set; end; end
 p Mx::D.new([3])
 
-# a module's Set that names another class gets none
-module Q
-  Set = Array
-  class B < Set; end
+# a module's Set made a Set subclass and reopened later, a subclass that
+# includes a program module named SubclassCompatible (by a path or nested
+# in it), keep Set's module
+module My; class Set < ::Set; end; end
+module My; class Set; def hi = 1; end; end
+module My; class D < Set; end; end
+p My::D.new([4])
+module Xm
+  module SubclassCompatible; def extra = 7; end
 end
-p Q::B.ancestors.take(3)
+class XS < Set
+  include Xm::SubclassCompatible
+end
+p XS.new([5]), XS.new([5]).extra
+class NS < Set
+  module SubclassCompatible; def hi = "hi"; end
+  include SubclassCompatible
+end
+p NS.new([6]), NS.new([6]).hi

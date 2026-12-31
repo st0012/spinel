@@ -9,4 +9,8 @@ Set[1]
 #<Bar::B: {1}>
 [Bar::B, Set::SubclassCompatible, Set]
 #<Mx::D: {3}>
-[Q::B, Array, Enumerable]
+#<My::D: {4}>
+#<XS: {5}>
+7
+#<NS: {6}>
+"hi"

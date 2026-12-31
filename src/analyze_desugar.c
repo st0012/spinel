@@ -33642,48 +33642,57 @@ static int set_compat_plain_stmt(const NodeTable *nt, const int *parent, int m) 
   if (up >= 0 && nt_kind(nt, up) == NK_BeginNode && nt_ref(nt, up, "statements") == st) up = parent[up];
   return up < 0 || nt_kind(nt, up) == NK_ProgramNode || class_def_is_class(nt, up) || class_def_is_module(nt, up);
 }
+/* Does node m name the constant Set by a write, or by a Symbol or String
+   (`const_set(:Set, ...)`, `remove_const("Set")`)? */
+static int set_compat_names_set(const NodeTable *nt, int m) {
+  switch (nt_kind(nt, m)) {
+  case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantAndWriteNode:
+  case NK_ConstantOperatorWriteNode: case NK_ConstantTargetNode: case NK_ConstantPathTargetNode: {
+    const char *nm = nt_str(nt, m, "name");
+    return nm && sp_streq(nm, "Set");
+  }
+  case NK_ConstantPathWriteNode: case NK_ConstantPathOrWriteNode: case NK_ConstantPathAndWriteNode:
+  case NK_ConstantPathOperatorWriteNode: {
+    int t = nt_ref(nt, m, "target");
+    const char *nm = t >= 0 ? nt_str(nt, t, "name") : NULL;
+    return !nm || sp_streq(nm, "Set");
+  }
+  case NK_SymbolNode: case NK_StringNode: {
+    const char *v = nt_str(nt, m, nt_kind(nt, m) == NK_SymbolNode ? "value" : "unescaped");
+    return v && sp_streq(v, "Set");
+  }
+  default: return 0;
+  }
+}
 /* Is the superclass the header of class node id names as `Set` surely a
    class other than the standard Set, by qs, its name as Ruby resolves it
-   there: a constant the module around it sets to a builtin class other
-   than Set (`Set = Array`), or a Set the program has defined before in
-   such a module (M::Set) with no superclass of its own, each a plain
-   statement of the module's body. Anything unsure (no name; a Set under
-   another superclass, `class M::Set < ::Set`; `Set = S`) counts as the
-   standard Set, as before. */
-static int set_compat_other_set(const NodeTable *nt, const int *parent, char **qn, const char *qs, int id) {
-  static const char *const other[] = { "Array", "Hash", "String", "Object", "Integer", "Float", "Symbol",
-    "Struct", "Range", "Proc", "Module", "Class", "Comparable", "Enumerable", "Kernel", NULL };
+   there (M::Set)? Only when the program defines M::Set once, before the
+   header, as a plain statement of a module's body, with no superclass of
+   its own (or as a module), and nothing in the program writes a constant
+   named Set or names one by a Symbol or String. Anything else counts as
+   the standard Set, as before. */
+static int set_compat_other_set(const NodeTable *nt, const int *parent, char **qn, const char *qs, int id, int n0) {
   if (!qs || sp_streq(qs, "Set")) return 0;
   size_t l = strlen(qs);
   if (l < 5 || strcmp(qs + l - 5, "::Set") != 0) return 0;
-  int res = 0;   /* (the last of them before the header decides) */
-  for (int m = 0; m < id; m++) {
-    if (qn[m] && (class_def_is_class(nt, m) || class_def_is_module(nt, m)) && sp_streq(qn[m], qs) &&
-        set_compat_plain_stmt(nt, parent, m)) {
-      res = class_def_is_module(nt, m) || class_def_super(nt, m) < 0;
+  int defs = 0, sure = 0;
+  for (int m = 0; m < n0; m++) {
+    if (qn[m] && (class_def_is_class(nt, m) || class_def_is_module(nt, m)) && sp_streq(qn[m], qs)) {
+      defs++;
+      sure = m < id && set_compat_plain_stmt(nt, parent, m) &&
+             (class_def_is_module(nt, m) || class_def_super(nt, m) < 0);
       continue;
     }
-    if (nt_kind(nt, m) != NK_ConstantWriteNode || !nt_str(nt, m, "name") || !sp_streq(nt_str(nt, m, "name"), "Set") ||
-        !set_compat_plain_stmt(nt, parent, m)) continue;
-    int v = nt_ref(nt, m, "value"), sc = parent[parent[m]];
-    if (sc >= 0 && nt_kind(nt, sc) == NK_BeginNode) sc = parent[sc];
-    if (sc < 0 || !qn[sc] || strlen(qn[sc]) != l - 5 || strncmp(qn[sc], qs, l - 5) != 0) continue;
-    /* (`Set = Array`: a builtin class other than Set, read from the top) */
-    const char *vn = v >= 0 && (nt_kind(nt, v) == NK_ConstantReadNode ||
-                                (nt_kind(nt, v) == NK_ConstantPathNode && nt_ref(nt, v, "parent") < 0))
-                   ? nt_str(nt, v, "name") : NULL;
-    int builtin = 0;
-    for (int k = 0; vn && other[k]; k++) builtin |= sp_streq(vn, other[k]);
-    res = builtin;
+    if (set_compat_names_set(nt, m)) return 0;
   }
-  return res;
+  return defs == 1 && sure;
 }
-/* Does class node id's body include, as a plain statement, a module whose
-   name ends in SubclassCompatible (the program's own, P::SubclassCompatible)?
-   Spinel tells the two modules apart by last name only, so Set's is then
-   left out, as before. */
+/* Does class node id's body include or prepend, as a plain statement, a
+   module named SubclassCompatible (the program's own, by its bare name or
+   a path)? Spinel tells it and Set's apart by last name only, so Set's
+   include is then written as before, by its bare name. */
 static int set_compat_own_include(const NodeTable *nt, int id) {
-  int body = class_def_body(nt, id), bn = 0;
+  int body = class_def_body(nt, id), bn = 0, r = 0;
   const int *bv = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
   for (int k = 0; k < bn; k++) {
     if (nt_kind(nt, bv[k]) != NK_CallNode || nt_ref(nt, bv[k], "receiver") >= 0) continue;
@@ -33693,10 +33702,12 @@ static int set_compat_own_include(const NodeTable *nt, int id) {
     for (int a = 0; a < an; a++) {
       NodeKind ak = nt_kind(nt, av[a]);
       const char *cn = ak == NK_ConstantReadNode || ak == NK_ConstantPathNode ? nt_str(nt, av[a], "name") : NULL;
-      if (cn && sp_streq(cn, "SubclassCompatible")) return 1;
+      if (!cn || !sp_streq(cn, "SubclassCompatible")) continue;
+      if (ak == NK_ConstantReadNode) return 1;
+      r = 2;
     }
   }
-  return 0;
+  return r;
 }
 int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
   NodeTable *nt = (NodeTable *)c->nt;
@@ -33733,7 +33744,8 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
       qn = parent ? inh_qualified_names(nt, parent, n0, &qs) : NULL;
       if (!qn || !qs) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
     }
-    if (set_compat_other_set(nt, parent, qn, qs[id], id) || set_compat_own_include(nt, id)) continue;
+    int own = set_compat_own_include(nt, id);
+    if (set_compat_other_set(nt, parent, qn, qs[id], id, n0)) continue;
     const char *cn = class_def_name(nt, id);
     if (cn && sp_streq(cn, "Set")) continue;
     int body = ee_body_stmts(nt, id);
@@ -33741,7 +33753,7 @@ int desugar_set_subclass_compat(Compiler *c, HostStep *h) {
     SnipFrame sf; memset(&sf, 0, sizeof sf); sf.line = 1;
     /* (from the top level: a SubclassCompatible of a module around the
        class is another module) */
-    NodeTable *tmp = sp_parse_snippet_in("include ::Set::SubclassCompatible\n", &sf);
+    NodeTable *tmp = sp_parse_snippet_in(own ? "include SubclassCompatible\n" : "include ::Set::SubclassCompatible\n", &sf);
     if (!tmp) continue;
     int st = nt_ref(tmp, tmp->root_id, "statements"), tn = 0;
     const int *ts = st >= 0 ? nt_arr(tmp, st, "body", &tn) : NULL;
