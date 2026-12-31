@@ -1,0 +1,5 @@
+{"a" => 1}
+{a: 1}
+JSON::ParserError
+[NaN]
+"wrong argument type Array (expected Hash)"

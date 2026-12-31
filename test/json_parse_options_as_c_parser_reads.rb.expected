@@ -12,3 +12,6 @@ on_load: [10, {"a" => 20}]
 additions with symbolize: ArgumentError: options :symbolize_names and :create_additions cannot be  used in conjunction
 Array options: TypeError: no implicit conversion of Symbol into Integer
 not a Hash: NoMethodError: undefined method 'fetch' for an instance of Fake
+a Class as options: NoMethodError: undefined method 'fetch' for class ClassOpts
+object_class from a non-Hash: NoMethodError: undefined method '[]=' for an instance of OnlyRead
+decimal_class not a class: [1.5]

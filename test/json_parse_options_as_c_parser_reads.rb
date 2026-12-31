@@ -53,3 +53,15 @@ class Fake
   def [](k) = nil
 end
 show "not a Hash", "[1]", Fake.new
+
+class ClassOpts
+  def self.[](k) = nil
+end
+show "a Class as options", "[1]", ClassOpts
+
+class OnlyRead
+  def [](k) = k == :object_class ? Point : nil
+end
+show "object_class from a non-Hash", "[1]", OnlyRead.new
+
+show "decimal_class not a class", "[1.5]", {decimal_class: 5}
