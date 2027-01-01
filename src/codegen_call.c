@@ -23729,11 +23729,46 @@ static int core_class_own_aref(Compiler *c, int id, int core) {
   CplanPresence pr;
   return cplan_presence(c, id, k, CT_CMETHOD | CT_OWN, "[]", &pr) == PR_PRESENT;
 }
+/* Is the own class-side `[]` of core class k (CORE_ARRAY or CORE_HASH) only singleton aliases that captured a builtin
+   class method, `class << Array; alias_method :[], :new; end`, with the flag the alias statement sets? Then, into
+   flag, the C global: nil until the alias has run, and until then the builtin [] answers the call */
+static int core_class_aref_alias_flag(Compiler *c, int core, char *flag, size_t cap) {
+  int k = comp_core_class(c, core);
+  if (k < 0) return 0;
+  const ClassInfo *ci = &c->classes[k];
+  int n = 0;
+  for (int i = 0; i < ci->naliases; i++) {
+    if (!sp_streq(ci->alias_new[i], "[]")) continue;
+    if (!ci->alias_sg[i] || ci->alias_builtin[i] != 2) return 0;
+    n++;
+  }
+  for (int si = 0; si < c->nscopes; si++)
+    if (c->scopes[si].class_id == k && c->scopes[si].is_cmethod && sp_streq(c->scopes[si].name, "[]")) return 0;
+  /* (a visibility word that names `[]`, `private :[]`: the alias's own dispatch says whether the call may run) */
+  const NodeTable *nt = c->nt;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    const char *cn = nt_str(nt, id, "name");
+    if (!sp_streq(cn, "private") && !sp_streq(cn, "protected") && !sp_streq(cn, "private_class_method") &&
+        !sp_streq(cn, "public") && !sp_streq(cn, "public_class_method")) continue;
+    int an = 0;
+    const int *av = call_args(nt, id, &an);
+    for (int a = 0; a < an; a++) {
+      NodeKind ak = nt_kind(nt, av[a]);
+      const char *lit = ak == NK_SymbolNode ? nt_str(nt, av[a], "value")
+                        : ak == NK_StringNode ? nt_str(nt, av[a], "unescaped") : NULL;
+      if (ak != NK_SymbolNode && ak != NK_StringNode) return 0;   /* (a computed name may be "[]") */
+      if (sp_streq(lit, "[]")) return 0;
+    }
+  }
+  return n > 0 && an_cm_alias_flag_cvar(c, k, "[]", flag, cap);
+}
 static int emit_core_class_aref_test(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   int recv = nt_ref(nt, id, "receiver");
+  char fa[440] = "", fh[440] = "";
   if (recv < 0 || g_core_aref_skip == id || !g_pre || !is_aref_name(view_swap_name(c, id)) ||
-      (core_class_own_aref(c, id, CORE_ARRAY) && core_class_own_aref(c, id, CORE_HASH)) ||
+      (core_class_own_aref(c, id, CORE_ARRAY) && !core_class_aref_alias_flag(c, CORE_ARRAY, fa, sizeof fa) &&
+       core_class_own_aref(c, id, CORE_HASH) && !core_class_aref_alias_flag(c, CORE_HASH, fh, sizeof fh)) ||
       comp_safe_nav(c, id) || repr_as_ty(c, recv) != TY_POLY || repr_of(c, id).kind != RK_BOXED)
     return 0;
   int argc = 0;
@@ -23776,14 +23811,25 @@ static int emit_core_class_aref_test(Compiler *c, int id, Buf *b) {
   if (kh < 0) kh = builtin_class_id("Hash");
   /* (a class whose own `self.[]` the program defines takes the call's own
      dispatch, which runs that def: only the other class's builtin []) */
-  int test_a = !core_class_own_aref(c, id, CORE_ARRAY), test_h = !core_class_own_aref(c, id, CORE_HASH);
-  char cond[256];
+  /* (an own `[]` that is only a later alias of a builtin class method: the builtin [] until the alias runs) */
+  int own_a = core_class_own_aref(c, id, CORE_ARRAY), own_h = core_class_own_aref(c, id, CORE_HASH);
+  int test_a = !own_a || core_class_aref_alias_flag(c, CORE_ARRAY, fa, sizeof fa);
+  int test_h = !own_h || core_class_aref_alias_flag(c, CORE_HASH, fh, sizeof fh);
+  if (!own_a) fa[0] = 0;
+  if (!own_h) fh[0] = 0;
+  char ka_t[512], kh_t[512];
+  snprintf(ka_t, sizeof ka_t, fa[0] ? "(%%s == %%d && %s.tag == SP_TAG_NIL)" : "%%s == %%d", fa);
+  snprintf(kh_t, sizeof kh_t, fh[0] ? "(%%s == %%d && %s.tag == SP_TAG_NIL)" : "%%s == %%d", fh);
+  char ta[600], th[600];
+  snprintf(ta, sizeof ta, ka_t, key, ka);
+  snprintf(th, sizeof th, kh_t, key, kh);
+  char cond[1600];
   if (valued & 2) {
     int kd = comp_builtin_class_named(c, "Dir");
     if (kd < 0) kd = builtin_class_id("Dir");
     snprintf(cond, sizeof cond, "(%s == %d", key, kd);
-    if ((valued & 1) && test_a) snprintf(cond + strlen(cond), sizeof cond - strlen(cond), " || %s == %d", key, ka);
-    if ((valued & 1) && test_h) snprintf(cond + strlen(cond), sizeof cond - strlen(cond), " || %s == %d", key, kh);
+    if ((valued & 1) && test_a) snprintf(cond + strlen(cond), sizeof cond - strlen(cond), " || %s", ta);
+    if ((valued & 1) && test_h) snprintf(cond + strlen(cond), sizeof cond - strlen(cond), " || %s", th);
     buf_printf(b, "({ %s(%s.tag == SP_TAG_CLASS && %s)) ? "
                   "sp_builtin_class_aref(%s == %d ? 'D' : %s == %d ? 'A' : 'H', %d, %s) : ({ %s%s; }); })",
                hp.p ? hp.p : "", tvn, cond, key, kd, key, ka, argc, ab.p, ip.p ? ip.p : "",
@@ -23791,8 +23837,8 @@ static int emit_core_class_aref_test(Compiler *c, int id, Buf *b) {
     free(ab.p); free(eb.p); free(hp.p); free(ip.p);
     return 1;
   }
-  if (test_a && test_h) snprintf(cond, sizeof cond, "(%s == %d || %s == %d)", key, ka, key, kh);
-  else snprintf(cond, sizeof cond, "%s == %d", key, test_a ? ka : kh);
+  if (test_a && test_h) snprintf(cond, sizeof cond, "(%s || %s)", ta, th);
+  else snprintf(cond, sizeof cond, "%s", test_a ? ta : th);
   buf_printf(b, "({ %s(%s.tag == SP_TAG_CLASS && %s) ? "
                 "sp_builtin_class_aref(%s == %d ? 'A' : 'H', %d, %s) : ({ %s%s; }); })",
              hp.p ? hp.p : "", tvn, cond, key, ka, argc, ab.p, ip.p ? ip.p : "",

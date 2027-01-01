@@ -1670,6 +1670,7 @@ int elab_form_runs(Compiler *c, int node);
    cannot read (a computed one, a send of a definition form, an eval of a
    String)? Yes too while the record is not being made. */
 int elab_names_method(Compiler *c, const char *name);
+int an_cm_alias_flag_cvar(Compiler *c, int ci, const char *nm, char *out, size_t cap);
 /* Does the literal block of call `call` run with the self around it: an iterator of the core classes, of a name neither
    the program nor a method_missing of its own answers? */
 int elab_block_keeps_self(Compiler *c, int call);

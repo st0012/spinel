@@ -34597,6 +34597,16 @@ static int cm_alias_flag_node(int ci, const char *nm) {
     if (g_cm_alias_flagged[i].ci == ci && sp_streq(g_cm_alias_flagged[i].nm, nm)) return g_cm_alias_flagged[i].node;
   return -1;
 }
+/* The C global of the flag that the singleton alias `nm` of class ci sets where it runs (cm_alias_flag_name), into
+   out: nil until the alias statement has run. 0 where no alias statement of the name has a flag */
+int an_cm_alias_flag_cvar(Compiler *c, int ci, const char *nm, char *out, size_t cap) {
+  int an = cm_alias_flag_node(ci, nm);
+  if (an < 0) return 0;
+  char flag[400];
+  cm_alias_flag_name(c, an, flag, sizeof flag);
+  snprintf(out, cap, "gv_%s", flag + 1);
+  return 1;
+}
 static void rewrite_builtin_cm_alias_call_in(Compiler *c, int id, int batch);
 void rewrite_builtin_cm_alias_call(Compiler *c, int id) { rewrite_builtin_cm_alias_call_in(c, id, 0); }
 static int cm_alias_copy(NodeTable *nt, int id, int live) {
