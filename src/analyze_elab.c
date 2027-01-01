@@ -34399,6 +34399,19 @@ static int lr_feat_body_inert(const NodeTable *nt, int hb) {
    of such, `super rescue x`, or a `begin` of such statements with only rescue clauses (no else, no ensure)? In a
    hook that never writes its parameter, its super mixes the module into the includer, which raises nothing, so no
    rescue clause runs, and the hook's value is not used: the hook left unrun is the mixin itself. */
+/* The arm that runs of if or unless s whose predicate is true, false or nil (its statements, -1 where that arm is
+   absent), or -2 where s is no such statement: the other arm never runs */
+static int lr_feat_literal_arm(const NodeTable *nt, int s) {
+  NodeKind k = s >= 0 ? nt_kind(nt, s) : NK_NilNode;
+  if (k != NK_IfNode && k != NK_UnlessNode) return -2;
+  int pr = nt_ref(nt, s, "predicate");
+  NodeKind pk = pr >= 0 ? nt_kind(nt, pr) : NK_StatementsNode;
+  if (pk != NK_TrueNode && pk != NK_FalseNode && pk != NK_NilNode) return -2;
+  int arm = (pk == NK_TrueNode) == (k == NK_IfNode) ? nt_ref(nt, s, "statements")
+                                                    : nt_ref(nt, s, k == NK_IfNode ? "subsequent" : "else_clause");
+  if (arm >= 0 && nt_kind(nt, arm) == NK_ElseNode) arm = nt_ref(nt, arm, "statements");
+  return arm;
+}
 static int lr_feat_stmt_quiet(const NodeTable *nt, int s);
 /* (the compiler whose program may define its own `binding` or `block_given?`, for lr_feat_stmt_quiet) */
 static Compiler *lr_fq_c;
@@ -34630,6 +34643,9 @@ static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
     int an = 0; nt_call_args(nt, s, &an);
     if (an == 0 && (sp_streq(nm, "block_given?") || sp_streq(nm, "binding")) && lr_fq_c && !elab_names_method(lr_fq_c, nm)) return 1;
   }
+  /* (a predicate of true, false or nil: only one arm runs, `super(log(base)) if false`, and the other is dead) */
+  int live = lr_feat_literal_arm(nt, s);
+  if (live != -2) return lr_feat_list_quiet(nt, live);
   if ((k == NK_IfNode || k == NK_UnlessNode) && nt_ref(nt, s, k == NK_IfNode ? "subsequent" : "else_clause") < 0) {
     int pr = nt_ref(nt, s, "predicate");
     if (k == NK_IfNode && pr >= 0 && nt_kind(nt, pr) == NK_CallNode && nt_ref(nt, pr, "receiver") < 0 &&
@@ -34640,6 +34656,17 @@ static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
   }
   if (k == NK_BeginNode && nt_ref(nt, s, "else_clause") < 0 && nt_ref(nt, s, "ensure_clause") < 0)
     return lr_feat_list_quiet(nt, nt_ref(nt, s, "statements"));
+  /* (an ensure clause runs after its statements on every run, after a `return` in them too: `begin; return;
+     ensure; super; end` mixes the module in once; a return in either stops the statements after the begin) */
+  if (k == NK_BeginNode && nt_ref(nt, s, "else_clause") < 0) {
+    int ens = nt_ref(nt, s, "ensure_clause"), was = lr_fq_ret;
+    if (!lr_feat_list_quiet(nt, nt_ref(nt, s, "statements"))) return 0;
+    int ret = lr_fq_ret;
+    lr_fq_ret = was;
+    if (!lr_feat_list_quiet(nt, ens >= 0 ? nt_ref(nt, ens, "statements") : -1)) return 0;
+    lr_fq_ret = lr_fq_ret || ret;
+    return 1;
+  }
   return 0;
 }
 /* Does node hold a super with a block literal (`super { ... }`)? */
@@ -34770,6 +34797,10 @@ static int lr_feat_sbr_walk(const NodeTable *nt, int s, int *seen) {
     for (int i = 0; i < an; i++) if (!lr_feat_ret_operand(nt, av[i], 0, seen)) return 0;
     return *seen;
   }
+  /* (a predicate of true, false or nil: only the arm that runs, as lr_feat_stmt_quiet reads it; a super in the dead
+     arm mixes nothing in) */
+  int live = lr_feat_literal_arm(nt, s);
+  if (live != -2) return lr_feat_sbr_walk(nt, live, seen);
   if (!*seen && nt_subtree_has_kind(nt, s, NK_ReturnNode)) return 0;
   if (lr_node_has_super(nt, s)) *seen = 1;
   return 1;

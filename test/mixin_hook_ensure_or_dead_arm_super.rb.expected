@@ -1,0 +1,9 @@
+:a
+:b
+:c
+:d
+:f
+false
+[DeadUnless, A, EnsureAfterNil, LiveArm, DeadArmSuper, EnsureSuper]
+[]
+:b
