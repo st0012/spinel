@@ -34709,9 +34709,49 @@ static int lr_feat_body_quiet(Compiler *c, const NodeTable *nt, int hb, const ch
 /* Is hook body hb quiet for a class body's mixin that leaves the hook unrun: lr_feat_body_quiet, or, where no super
    may reach a program's own hook (super_user 0), the wider test (lr_fq_wide) with a super that surely runs ahead of
    any return: `begin; return; ensure; super; end`, `super(log(base)) if false; super` */
-static int lr_feat_own_left_quiet(Compiler *c, const NodeTable *nt, int hb, const char *param, int super_user) {
+/* (may the program call or replace hook `name` of module mod by another way than def dn: another def of the name on
+   any receiver, a Symbol or String of the name (alias_method, define_singleton_method, send, undef_method), a def
+   of a computed name, or an eval of a String) */
+/* (is def d, of a singleton method `name`, a sure entry of another module's own history: `module N; def
+   self.append_features` defines N's hook, not mod's) */
+static int lr_feat_def_elsewhere(Compiler *c, int d, const char *name, int mod) {
+  for (int k = 0; k < c->nclasses; k++) {
+    if (k == mod) continue;
+    const LrHist *h = lr_hist(c->lrec, k, 1, name, 0);
+    for (int j = 0; h && j < h->n; j++)
+      if (h->v[j].node == d) return h->v[j].kind == LR_DEF && !h->v[j].may && h->n == 1;
+  }
+  return 0;
+}
+static int lr_feat_hook_touched(Compiler *c, const NodeTable *nt, const char *name, int dn, int mod) {
+  if (!c->lrec || c->lrec->names_any || c->lrec->nanon) return 1;
+  for (int i = 0; i < nt->count; i++) {
+    NodeKind k = nt_kind(nt, i);
+    if (k == NK_DefNode && i != dn && sp_streq(nt_str(nt, i, "name"), name) && !lr_feat_def_elsewhere(c, i, name, mod))
+      return 1;
+    if ((k == NK_SymbolNode || k == NK_StringNode) && sp_streq(lr_feat_lit_name(nt, i), name)) return 1;
+    if (k == NK_CallNode && nt_ref(nt, i, "arguments") >= 0) {
+      const char *cn = nt_str(nt, i, "name");
+      if (sp_streq(cn, "eval") || sp_streq(cn, "instance_eval") || sp_streq(cn, "class_eval") ||
+          sp_streq(cn, "module_eval") || sp_streq(cn, "binding")) return 1;
+    }
+  }
+  return 0;
+}
+/* (the allow-list for the wider test: the mixin into a class, not a module, where a cyclic mixin would raise; a
+   program that may freeze no class, where Module's hook would raise FrozenError; one def of the hook that surely
+   ran and that nothing else replaces, aliases or calls by name) */
+static int lr_feat_own_left_wide_ok(Compiler *c, const NodeTable *nt, const LrEvent *v, int dn) {
+  if (v->cls < 0 || v->cls >= c->nclasses || comp_class_is_module(c, &c->classes[v->cls])) return 0;
+  if (lr_prog_may_freeze(c)) return 0;
+  const LrHist *h = lr_hist(c->lrec, v->mod, 1, v->name, 0);
+  if (!h || h->n != 1 || h->v[0].kind != LR_DEF || h->v[0].may || h->v[0].node != dn) return 0;
+  return !lr_feat_hook_touched(c, nt, v->name, dn, v->mod);
+}
+static int lr_feat_own_left_quiet(Compiler *c, const NodeTable *nt, int hb, const char *param, int super_user,
+                                  const LrEvent *v, int dn) {
   if (lr_feat_body_quiet(c, nt, hb, param)) return 1;
-  if (super_user || hb < 0) return 0;
+  if (super_user || hb < 0 || !lr_feat_own_left_wide_ok(c, nt, v, dn)) return 0;
   lr_fq_wide = 1;
   int seen = 0;
   int q = lr_feat_body_quiet(c, nt, hb, param) && lr_feat_sbr_walk(nt, hb, &seen) && seen;
@@ -35752,7 +35792,7 @@ static int lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, Loa
                        (self_hook || sclass_hook ? lr_hook_super_live(c, v->mod, v->name, p) : lr_feat_ext_super_live(c, v->mod, v->name, dn, p));
       int own_left = mxn && mcn && !(lr_defines(c->lrec, mxn) && an_user_method_reaches(c, mxn, 1)) &&
                      !(lr_defines(c->lrec, mcn) && an_user_method_reaches(c, mcn, 1)) &&
-                     (!lr_feat_own_left_quiet(c, nt, hb, qparam, super_user) || !lr_feat_params_inert(c, nt, hb, dn, is_builder)) &&
+                     (!lr_feat_own_left_quiet(c, nt, hb, qparam, super_user, v, dn) || !lr_feat_params_inert(c, nt, hb, dn, is_builder)) &&
                      !lr_feat_concern_marks(nt, hb);
       lr_fq_param = NULL;
       lr_fq_dn = -1;
