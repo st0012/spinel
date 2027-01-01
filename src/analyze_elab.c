@@ -34725,11 +34725,25 @@ static int lr_feat_def_elsewhere(Compiler *c, int d, const char *name, int mod) 
 }
 static int lr_feat_hook_touched(Compiler *c, const NodeTable *nt, const char *name, int dn, int mod) {
   if (!c->lrec || c->lrec->names_any || c->lrec->nanon) return 1;
+  /* (another module's def counts as its own only where no constant may name mod too: `N = self`, `N = M.itself`) */
+  int alias_free = 1;
+  for (int i = 0; i < nt->count && alias_free; i++) {
+    NodeKind k = nt_kind(nt, i);
+    if (k != NK_ConstantWriteNode && k != NK_ConstantPathWriteNode && k != NK_ConstantOrWriteNode &&
+        k != NK_ConstantPathOrWriteNode) continue;
+    int val = nt_ref(nt, i, "value");
+    NodeKind vk = val >= 0 ? nt_kind(nt, val) : NK_NilNode;
+    if (!(vk == NK_IntegerNode || vk == NK_FloatNode || vk == NK_StringNode || vk == NK_SymbolNode || vk == NK_NilNode ||
+          vk == NK_TrueNode || vk == NK_FalseNode || vk == NK_ArrayNode || vk == NK_HashNode || vk == NK_RangeNode))
+      alias_free = 0;
+  }
   for (int i = 0; i < nt->count; i++) {
     NodeKind k = nt_kind(nt, i);
-    if (k == NK_DefNode && i != dn && sp_streq(nt_str(nt, i, "name"), name) && !lr_feat_def_elsewhere(c, i, name, mod))
+    if (k == NK_DefNode && i != dn && sp_streq(nt_str(nt, i, "name"), name) && !(alias_free && lr_feat_def_elsewhere(c, i, name, mod)))
       return 1;
     if ((k == NK_SymbolNode || k == NK_StringNode) && sp_streq(lr_feat_lit_name(nt, i), name)) return 1;
+    /* (a call of the hook by name, `M.append_features(B)`) */
+    if (k == NK_CallNode && sp_streq(nt_str(nt, i, "name"), name)) return 1;
     if (k == NK_CallNode && nt_ref(nt, i, "arguments") >= 0) {
       const char *cn = nt_str(nt, i, "name");
       if (sp_streq(cn, "eval") || sp_streq(cn, "instance_eval") || sp_streq(cn, "class_eval") ||
@@ -34738,11 +34752,13 @@ static int lr_feat_hook_touched(Compiler *c, const NodeTable *nt, const char *na
   }
   return 0;
 }
-/* (the allow-list for the wider test: the mixin into a class, not a module, where a cyclic mixin would raise; a
+/* (the allow-list for the wider test: the mixin into a program's class, not a module, where a cyclic mixin would raise; a
    program that may freeze no class, where Module's hook would raise FrozenError; one def of the hook that surely
    ran and that nothing else replaces, aliases or calls by name) */
 static int lr_feat_own_left_wide_ok(Compiler *c, const NodeTable *nt, const LrEvent *v, int dn) {
-  if (v->cls < 0 || v->cls >= c->nclasses || comp_class_is_module(c, &c->classes[v->cls])) return 0;
+  /* (a program's own class: a builtin target, BasicObject or Array, takes the module by another path) */
+  if (v->cls < 0 || v->cls >= c->nclasses || comp_class_is_module(c, &c->classes[v->cls]) ||
+      c->classes[v->cls].is_builtin_const) return 0;
   if (lr_prog_may_freeze(c)) return 0;
   const LrHist *h = lr_hist(c->lrec, v->mod, 1, v->name, 0);
   if (!h || h->n != 1 || h->v[0].kind != LR_DEF || h->v[0].may || h->v[0].node != dn) return 0;
