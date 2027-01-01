@@ -79,6 +79,3 @@ p o.a, o.b, o.c, o.d, o.f
 p o.respond_to?(:e)
 p A.ancestors.take(6)
 p $log
-
-B = Class.new { include DeadArmSuper }
-p B.new.b

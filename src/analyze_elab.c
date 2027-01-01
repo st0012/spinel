@@ -34413,6 +34413,9 @@ static int lr_feat_literal_arm(const NodeTable *nt, int s) {
   return arm;
 }
 static int lr_feat_stmt_quiet(const NodeTable *nt, int s);
+/* (set by lr_feat_own_left_quiet alone: also read a begin with an ensure clause and only the live arm of an if on
+   true, false or nil; the other callers keep the narrower test) */
+static int lr_fq_wide;
 static int lr_feat_sbr_walk(const NodeTable *nt, int s, int *seen);
 /* (the compiler whose program may define its own `binding` or `block_given?`, for lr_feat_stmt_quiet) */
 static Compiler *lr_fq_c;
@@ -34645,7 +34648,7 @@ static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
     if (an == 0 && (sp_streq(nm, "block_given?") || sp_streq(nm, "binding")) && lr_fq_c && !elab_names_method(lr_fq_c, nm)) return 1;
   }
   /* (a predicate of true, false or nil: only one arm runs, `super(log(base)) if false`, and the other is dead) */
-  int live = lr_feat_literal_arm(nt, s);
+  int live = lr_fq_wide ? lr_feat_literal_arm(nt, s) : -2;
   if (live != -2) return lr_feat_list_quiet(nt, live);
   if ((k == NK_IfNode || k == NK_UnlessNode) && nt_ref(nt, s, k == NK_IfNode ? "subsequent" : "else_clause") < 0) {
     int pr = nt_ref(nt, s, "predicate");
@@ -34659,11 +34662,12 @@ static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
     return lr_feat_list_quiet(nt, nt_ref(nt, s, "statements"));
   /* (an ensure clause runs after its statements on every run, after a `return` in them too: `begin; return;
      ensure; super; end` mixes the module in once; a return in either stops the statements after the begin) */
-  /* (not with a rescue clause, which a FrozenError of Module's hook may run; where the statements return, the ensure
-     clause must surely run a super, or the hook mixes nothing in) */
-  if (k == NK_BeginNode && nt_ref(nt, s, "else_clause") < 0 && nt_ref(nt, s, "rescue_clause") < 0) {
+  /* (not with a rescue clause, or a return in the ensure clause: either may take a FrozenError of Module's hook;
+     where the statements return, the ensure clause must surely run a super, or the hook mixes nothing in) */
+  if (lr_fq_wide && k == NK_BeginNode && nt_ref(nt, s, "else_clause") < 0 && nt_ref(nt, s, "rescue_clause") < 0) {
     int ens = nt_ref(nt, s, "ensure_clause"), was = lr_fq_ret;
     int es = ens >= 0 ? nt_ref(nt, ens, "statements") : -1;
+    if (es >= 0 && nt_subtree_has_kind(nt, es, NK_ReturnNode)) return 0;
     if (!lr_feat_list_quiet(nt, nt_ref(nt, s, "statements"))) return 0;
     int ret = lr_fq_ret, seen = 0;
     if (ret && !was && !(lr_feat_sbr_walk(nt, es, &seen) && seen)) return 0;
@@ -34700,6 +34704,18 @@ static int lr_feat_body_quiet(Compiler *c, const NodeTable *nt, int hb, const ch
     lr_fq_c = NULL;
   }
   lr_fq_param = was;
+  return q;
+}
+/* Is hook body hb quiet for a class body's mixin that leaves the hook unrun: lr_feat_body_quiet, or, where no super
+   may reach a program's own hook (super_user 0), the wider test (lr_fq_wide) with a super that surely runs ahead of
+   any return: `begin; return; ensure; super; end`, `super(log(base)) if false; super` */
+static int lr_feat_own_left_quiet(Compiler *c, const NodeTable *nt, int hb, const char *param, int super_user) {
+  if (lr_feat_body_quiet(c, nt, hb, param)) return 1;
+  if (super_user || hb < 0) return 0;
+  lr_fq_wide = 1;
+  int seen = 0;
+  int q = lr_feat_body_quiet(c, nt, hb, param) && lr_feat_sbr_walk(nt, hb, &seen) && seen;
+  lr_fq_wide = 0;
   return q;
 }
 /* A feature hook the mixin at node leaves unrun, where CRuby runs it, and whose body does more than its supers:
@@ -34778,6 +34794,14 @@ static int lr_feat_sbr_walk(const NodeTable *nt, int s, int *seen) {
   }
   if (k == NK_ParenthesesNode) return lr_feat_sbr_walk(nt, nt_ref(nt, s, "body"), seen);
   if (k == NK_BeginNode) {
+    /* (lr_fq_wide: an ensure clause with no return that surely runs a super mixes the module in, after a return in
+       the statements too) */
+    int ens = nt_ref(nt, s, "ensure_clause"), es = ens >= 0 ? nt_ref(nt, ens, "statements") : -1, es_seen = 0;
+    if (lr_fq_wide && es >= 0 && nt_ref(nt, s, "rescue_clause") < 0 && !nt_subtree_has_kind(nt, es, NK_ReturnNode) &&
+        lr_feat_sbr_walk(nt, es, &es_seen) && es_seen) {
+      *seen = 1;
+      return 1;
+    }
     if (!lr_feat_sbr_walk(nt, nt_ref(nt, s, "statements"), seen)) return 0;
     /* (a rescue, else or ensure clause: a return there runs after the statements, which may stop at a raise) */
     const char *cl[] = { "rescue_clause", "else_clause", "ensure_clause" };
@@ -34804,7 +34828,7 @@ static int lr_feat_sbr_walk(const NodeTable *nt, int s, int *seen) {
   }
   /* (a predicate of true, false or nil: only the arm that runs, as lr_feat_stmt_quiet reads it; a super in the dead
      arm mixes nothing in) */
-  int live = lr_feat_literal_arm(nt, s);
+  int live = lr_fq_wide ? lr_feat_literal_arm(nt, s) : -2;
   if (live != -2) return lr_feat_sbr_walk(nt, live, seen);
   if (!*seen && nt_subtree_has_kind(nt, s, NK_ReturnNode)) return 0;
   if (lr_node_has_super(nt, s)) *seen = 1;
@@ -35723,9 +35747,12 @@ static int lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, Loa
       /* (likewise for one whose body does more than its supers and is not of a Concern's shape, which the deps
          record does not make: a super under a rescue or an ensure, a write of the value of a begin, a mixin by
          `base.send(:include, M)`, any other statement) */
+      /* (a super that may reach a program's own hook, of a module the owner extends, which the hook left unrun skips) */
+      int super_user = hb >= 0 && lr_node_has_super(nt, hb) &&
+                       (self_hook || sclass_hook ? lr_hook_super_live(c, v->mod, v->name, p) : lr_feat_ext_super_live(c, v->mod, v->name, dn, p));
       int own_left = mxn && mcn && !(lr_defines(c->lrec, mxn) && an_user_method_reaches(c, mxn, 1)) &&
                      !(lr_defines(c->lrec, mcn) && an_user_method_reaches(c, mcn, 1)) &&
-                     (!lr_feat_body_quiet(c, nt, hb, qparam) || !lr_feat_params_inert(c, nt, hb, dn, is_builder)) &&
+                     (!lr_feat_own_left_quiet(c, nt, hb, qparam, super_user) || !lr_feat_params_inert(c, nt, hb, dn, is_builder)) &&
                      !lr_feat_concern_marks(nt, hb);
       lr_fq_param = NULL;
       lr_fq_dn = -1;
