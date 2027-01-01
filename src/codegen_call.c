@@ -23732,6 +23732,69 @@ static int core_class_own_aref(Compiler *c, int id, int core) {
 /* Is the own class-side `[]` of core class k (CORE_ARRAY or CORE_HASH) only singleton aliases that captured a builtin
    class method, `class << Array; alias_method :[], :new; end`, with the flag the alias statement sets? Then, into
    flag, the C global: nil until the alias has run, and until then the builtin [] answers the call */
+/* (does the program name `[]` only in the one alias statement: no other Symbol or String "[]" (undef, remove_method,
+   a visibility word, send), no `def X.[]` on any receiver, and no call that takes a method name computed at run
+   time) */
+static int core_aref_named_once(Compiler *c) {
+  static const Compiler *memo_c;
+  static int memo_n = -1, memo = 0;
+  const NodeTable *nt = c->nt;
+  if (memo_c == c && memo_n == nt->count) return memo;
+  static const char *const namers[] = { "undef_method", "remove_method", "private", "protected", "public",
+    "private_class_method", "public_class_method", "module_function", "define_method", "define_singleton_method",
+    "alias_method", "send", "__send__", "public_send", "instance_method", "method", "singleton_method", NULL };
+  int ok = 1;
+  long long alias_line = -1;
+  for (int i = 0; i < nt->count && ok; i++) {
+    NodeKind k = nt_kind(nt, i);
+    /* (one alias statement of `[]` in the source: a second one, `def m; class << Array; alias_method :[], :new`,
+       shares the first one's flag and does not write it. A compiler's copy keeps the line) */
+    int newn = k == NK_AliasMethodNode ? nt_ref(nt, i, "new_name") : -1;
+    int is_alias = newn >= 0 && nt_kind(nt, newn) == NK_SymbolNode && sp_streq(nt_str(nt, newn, "value"), "[]");
+    if (k == NK_CallNode && sp_streq(nt_str(nt, i, "name"), "alias_method")) {
+      int an = 0;
+      const int *av = call_args(nt, i, &an);
+      is_alias = an > 0 && nt_kind(nt, av[0]) == NK_SymbolNode && sp_streq(nt_str(nt, av[0], "value"), "[]");
+    }
+    if (is_alias) {
+      long long ln = nt_int(nt, i, "node_line", 0) * 4096 + nt_int(nt, i, "node_file", 0);
+      if (alias_line >= 0 && ln != alias_line) ok = 0;
+      alias_line = ln;
+    }
+    if (k == NK_UndefNode) {
+      int nn = 0;
+      const int *nv = nt_arr(nt, i, "names", &nn);
+      for (int a = 0; a < nn; a++) {
+        const char *v = nt_kind(nt, nv[a]) == NK_SymbolNode ? nt_str(nt, nv[a], "value") : NULL;
+        if (!v || sp_streq(v, "[]")) ok = 0;
+      }
+    } else if (k == NK_DefNode) {
+      if (nt_ref(nt, i, "receiver") >= 0 && sp_streq(nt_str(nt, i, "name"), "[]")) ok = 0;
+    } else if (k == NK_CallNode) {
+      const char *cn = nt_str(nt, i, "name");
+      int known = 0;
+      for (int q = 0; cn && namers[q]; q++) if (sp_streq(cn, namers[q])) known = 1;
+      if (!known) continue;
+      int alias = sp_streq(cn, "alias_method"), an = 0;
+      const int *av = call_args(nt, i, &an);
+      for (int a = 0; a < an; a++) {
+        NodeKind ak = nt_kind(nt, av[a]);
+        const char *v = ak == NK_SymbolNode ? nt_str(nt, av[a], "value")
+                        : ak == NK_StringNode ? nt_str(nt, av[a], "unescaped") : NULL;
+        if (!v && ak == NK_StringNode) v = nt_str(nt, av[a], "content");
+        /* (the first argument names the method: any other kind may be "[]" at run time; an alias_method's first
+           argument is the new name, which the class's alias entries already count) */
+        if (a == 0 && ak != NK_SymbolNode && ak != NK_StringNode) ok = 0;
+        if (v && sp_streq(v, "[]") && !(alias && a == 0)) ok = 0;
+      }
+    }
+  }
+  memo_c = c; memo_n = nt->count; memo = ok;
+  return ok;
+}
+/* Is the own class-side `[]` of core class k (CORE_ARRAY or CORE_HASH) only one singleton alias statement that captured
+   a builtin class method, `class << Array; alias_method :[], :new; end`, with the flag that statement sets? Then, into
+   flag, the C global: nil until the alias has run, and until then the builtin [] answers the call */
 static int core_class_aref_alias_flag(Compiler *c, int core, char *flag, size_t cap) {
   int k = comp_core_class(c, core);
   if (k < 0) return 0;
@@ -23742,25 +23805,11 @@ static int core_class_aref_alias_flag(Compiler *c, int core, char *flag, size_t 
     if (!ci->alias_sg[i] || ci->alias_builtin[i] != 2) return 0;
     n++;
   }
+  /* (one statement: a second one shares the first one's flag, which it may not write) */
+  if (n != 1) return 0;
   for (int si = 0; si < c->nscopes; si++)
     if (c->scopes[si].class_id == k && c->scopes[si].is_cmethod && sp_streq(c->scopes[si].name, "[]")) return 0;
-  /* (a visibility word that names `[]`, `private :[]`: the alias's own dispatch says whether the call may run) */
-  const NodeTable *nt = c->nt;
-  NT_FOREACH_KIND(nt, NK_CallNode, id) {
-    const char *cn = nt_str(nt, id, "name");
-    if (!sp_streq(cn, "private") && !sp_streq(cn, "protected") && !sp_streq(cn, "private_class_method") &&
-        !sp_streq(cn, "public") && !sp_streq(cn, "public_class_method")) continue;
-    int an = 0;
-    const int *av = call_args(nt, id, &an);
-    for (int a = 0; a < an; a++) {
-      NodeKind ak = nt_kind(nt, av[a]);
-      const char *lit = ak == NK_SymbolNode ? nt_str(nt, av[a], "value")
-                        : ak == NK_StringNode ? nt_str(nt, av[a], "unescaped") : NULL;
-      if (ak != NK_SymbolNode && ak != NK_StringNode) return 0;   /* (a computed name may be "[]") */
-      if (sp_streq(lit, "[]")) return 0;
-    }
-  }
-  return n > 0 && an_cm_alias_flag_cvar(c, k, "[]", flag, cap);
+  return core_aref_named_once(c) && an_cm_alias_flag_cvar(c, k, "[]", flag, cap);
 }
 static int emit_core_class_aref_test(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
