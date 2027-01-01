@@ -34413,6 +34413,7 @@ static int lr_feat_literal_arm(const NodeTable *nt, int s) {
   return arm;
 }
 static int lr_feat_stmt_quiet(const NodeTable *nt, int s);
+static int lr_feat_sbr_walk(const NodeTable *nt, int s, int *seen);
 /* (the compiler whose program may define its own `binding` or `block_given?`, for lr_feat_stmt_quiet) */
 static Compiler *lr_fq_c;
 /* (the hook's parameter, which a plain super passes on; a `return` seen ahead of the statement asked) */
@@ -34658,12 +34659,16 @@ static int lr_feat_stmt_quiet(const NodeTable *nt, int s) {
     return lr_feat_list_quiet(nt, nt_ref(nt, s, "statements"));
   /* (an ensure clause runs after its statements on every run, after a `return` in them too: `begin; return;
      ensure; super; end` mixes the module in once; a return in either stops the statements after the begin) */
-  if (k == NK_BeginNode && nt_ref(nt, s, "else_clause") < 0) {
+  /* (not with a rescue clause, which a FrozenError of Module's hook may run; where the statements return, the ensure
+     clause must surely run a super, or the hook mixes nothing in) */
+  if (k == NK_BeginNode && nt_ref(nt, s, "else_clause") < 0 && nt_ref(nt, s, "rescue_clause") < 0) {
     int ens = nt_ref(nt, s, "ensure_clause"), was = lr_fq_ret;
+    int es = ens >= 0 ? nt_ref(nt, ens, "statements") : -1;
     if (!lr_feat_list_quiet(nt, nt_ref(nt, s, "statements"))) return 0;
-    int ret = lr_fq_ret;
+    int ret = lr_fq_ret, seen = 0;
+    if (ret && !was && !(lr_feat_sbr_walk(nt, es, &seen) && seen)) return 0;
     lr_fq_ret = was;
-    if (!lr_feat_list_quiet(nt, ens >= 0 ? nt_ref(nt, ens, "statements") : -1)) return 0;
+    if (!lr_feat_list_quiet(nt, es)) return 0;
     lr_fq_ret = lr_fq_ret || ret;
     return 1;
   }
