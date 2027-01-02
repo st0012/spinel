@@ -36429,6 +36429,9 @@ static int ver_builtin_instance_answers(Compiler *c, int cls, const char *name, 
   if (!root || is_object_base_name(root) || ver_builtin_walks_own_each(c, cls, name)) return 0;
   /* (...or Enumerable's, for a class over Array or Hash) */
   int en = !c->classes[cls].is_builtin_const && (sp_streq(root, "Array") || sp_streq(root, "Hash"));
+  /* (and, for a reopened Array or Hash itself, Enumerable's to_set alone: other Enumerable names, inject or max_by,
+     take a block the else arm does not hand on) */
+  if (c->classes[cls].is_builtin_const && cdef_core_enum_to_set(c->nt, root, name)) en = 1;
   if (!builtin_method_arity(root, name, &a) && !(en && builtin_enumerable_call_arity(name, &a))) return 0;
   return a == ar || (a < 0 && ar >= -a - 1);
 }

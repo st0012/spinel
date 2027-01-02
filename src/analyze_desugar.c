@@ -41436,13 +41436,27 @@ static int cdef_group_exhaustive(const NodeTable *nt, const CondDef *g, int ng) 
   return cdef_chain_defs(nt, g[0].top, g, ng) == ng;
 }
 
+/* See analyze.h. */
+int cdef_core_enum_to_set(const NodeTable *nt, const char *cn, const char *name) {
+  if (!(sp_streq(cn, "Array") || sp_streq(cn, "Hash")) || !sp_streq(name, "to_set")) return 0;
+  /* (only where the program names it in plain calls and defs alone: not where a call of it takes a block, which the
+     else arm does not hand on, nor where a Symbol or String names it, a send, a Method, an undef_method or an alias,
+     which the entry does not follow) */
+  for (int id = 0; id < nt->count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_CallNode && nt_ref(nt, id, "block") >= 0 && sp_streq(nt_str(nt, id, "name"), name)) return 0;
+    if (k == NK_SymbolNode && sp_streq(nt_str(nt, id, "value"), name)) return 0;
+    if (k == NK_StringNode && sp_streq(nt_str(nt, id, "content"), name)) return 0;
+  }
+  return 1;
+}
 /* Does class body cls reopen a builtin class (a top-level `class Array`)
    whose own instance methods include `name`, by CRuby's arity table? */
 static int cdef_builtin_reopen_answers(Compiler *c, int cls, const char *name) {
   const char *cn = class_def_key(c, cls);
   int a = 0;
   return cn && !strstr(cn, "__") && (is_builtin_class_name(cn) || is_builtin_module_name(cn)) &&
-         !is_object_base_name(cn) && builtin_method_arity(cn, name, &a);
+         !is_object_base_name(cn) && (builtin_method_arity(cn, name, &a) || cdef_core_enum_to_set(c->nt, cn, name));
 }
 /* The builtin module a receiverless `include`, `prepend` or `extend` names among its
    arguments (`Comparable`, `::Kernel`), or NULL. */

@@ -1701,6 +1701,10 @@ int elab_foreign_mixin_open(Compiler *c, int cls, int body, int only_stmt);   /*
    module, in the order they run: `include A, B` as `include B` then
    `include A`, A nearest; *n their number */
 const LrMixin *elab_class_mixins(Compiler *c, int cls, int *n);
+/* Is name Enumerable's to_set on a reopened Array or Hash (cn, the class's name), which has no to_set of its own but
+   answers Enumerable's, where the program names it only in plain calls without a block and in defs? The else arm of
+   a conditional def of it calls that builtin, without a block */
+int cdef_core_enum_to_set(const NodeTable *nt, const char *cn, const char *name);
 void elab_hold_singleton(Compiler *c, int cls);
 void elab_note_singleton_extend(Compiler *c, int cls, int mod, int node, int arg);
 int elab_class_mixin_stmt_first(Compiler *c, int cls, int stmt);   /* first index in elab_class_mixins(c, cls) with node == stmt, or -1 */
