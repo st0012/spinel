@@ -412,6 +412,30 @@ static int program_defines_eq_on(Compiler *c, int id, const char *cn) {
 static int program_defines_elem_eq(Compiler *c, int id, TyKind rt) {
   return program_defines_eq_on(c, id, rt == TY_INT_ARRAY ? "Integer" : rt == TY_STR_ARRAY ? "String" : "Float");
 }
+/* Does any constant write of the program, of any form, set a constant named cn (its last segment)? */
+static int eq_const_written(const NodeTable *nt, const char *cn) {
+  const char *bare = strrchr(cn, ':');
+  bare = bare ? bare + 1 : cn;
+  static const NodeKind plain[] = { NK_ConstantWriteNode, NK_ConstantOrWriteNode, NK_ConstantAndWriteNode,
+                                    NK_ConstantOperatorWriteNode, NK_ConstantTargetNode, NK_ConstantPathTargetNode };
+  static const NodeKind path[] = { NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantPathAndWriteNode,
+                                   NK_ConstantPathOperatorWriteNode };
+  for (size_t j = 0; j < sizeof plain / sizeof plain[0]; j++) {
+    int n = 0;
+    const int *v = nt_nodes_of_kind(nt, plain[j], &n);
+    for (int i = 0; i < n; i++)
+      if (nt_str(nt, v[i], "name") && sp_streq(nt_str(nt, v[i], "name"), bare)) return 1;
+  }
+  for (size_t j = 0; j < sizeof path / sizeof path[0]; j++) {
+    int n = 0;
+    const int *v = nt_nodes_of_kind(nt, path[j], &n);
+    for (int i = 0; i < n; i++) {
+      int tg = nt_ref(nt, v[i], "target");
+      if (tg >= 0 && nt_str(nt, tg, "name") && sp_streq(nt_str(nt, tg, "name"), bare)) return 1;
+    }
+  }
+  return 0;
+}
 /* May an == that the program keeps on Object be a `class Rational` body's? Only a def of == in the body of Object,
    Kernel or a class of the program's own, or at the top level, is known not to be. A def in any other body (a builtin
    reopened by its name or by a constant that holds it), or a Symbol or String that names == (an alias, a
@@ -447,6 +471,8 @@ static int object_eq_may_be_rationals(Compiler *c) {
     /* (desugar_builtin_reopen_methods moves a `class Rational` body's def onto Object behind an is_a?(Rational) arm) */
     if (bx_guard_arm_names(nt, v[i], "Rational")) return mans;
     if (sp_streq(cn, "Object") || sp_streq(cn, "Kernel")) continue;
+    /* (a class whose constant a write sets, `R = 2r.class`, may be Rational: `class R` reopens it) */
+    if (eq_const_written(nt, cn)) return mans;
     int k = comp_class_at_ruby_path(c, cn);
     if (k < 0 || k >= c->nclasses || is_builtin_reopen(c->classes[k].name) || c->classes[k].is_builtin_const ||
         c->classes[k].is_native_class || class_builtin_superclass(c, k) != -116)
