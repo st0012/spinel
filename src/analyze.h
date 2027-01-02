@@ -1866,6 +1866,8 @@ const char *vis_arg_name(const NodeTable *nt, int arg);   /* a Symbol or String 
 /* ...asked of the compiler: where the readers move from the name the header
    was stamped with to the class it opened (#10793) */
 const char *class_def_key(const Compiler *c, int def_node);
+/* Does def's body open with an `is_a?(cls)` arm that desugar made when it moved a `class cls` body's def onto Object? */
+int bx_guard_arm_names(const NodeTable *nt, int def, const char *cls);
 const char *class_def_bare_key(const Compiler *c, int def_node);
 void class_def_set_body(NodeTable *nt, int def_node, int body);   /* its body statements, as a pass rebuilds them */
 /* output call id has no block, or one its value form can drop (analyze_infer.c) */

@@ -412,10 +412,53 @@ static int program_defines_eq_on(Compiler *c, int id, const char *cn) {
 static int program_defines_elem_eq(Compiler *c, int id, TyKind rt) {
   return program_defines_eq_on(c, id, rt == TY_INT_ARRAY ? "Integer" : rt == TY_STR_ARRAY ? "String" : "Float");
 }
+/* May an == that the program keeps on Object be a `class Rational` body's? Only a def of == in the body of Object,
+   Kernel or a class of the program's own, or at the top level, is known not to be. A def in any other body (a builtin
+   reopened by its name or by a constant that holds it), or a Symbol or String that names == (an alias, a
+   define_method, a send), may be Rational's. */
+static int object_eq_may_be_rationals(Compiler *c) {
+  static const Compiler *mc;
+  static int mcount = -1, mans;
+  if (mc == c && mcount == c->nt->count) return mans;
+  mc = c, mcount = c->nt->count, mans = 1;
+  const NodeTable *nt = c->nt;
+  const int *pm = comp_parent_map(c);
+  if (!pm) return mans;
+  int n = 0;
+  const int *v = nt_nodes_of_kind(nt, NK_SymbolNode, &n);
+  for (int i = 0; i < n; i++)
+    if (sp_streq(nt_str(nt, v[i], "value"), "==")) return mans;
+  v = nt_nodes_of_kind(nt, NK_StringNode, &n);
+  for (int i = 0; i < n; i++)
+    if (sp_streq(nt_str(nt, v[i], "content"), "==")) return mans;
+  v = nt_nodes_of_kind(nt, NK_DefNode, &n);
+  for (int i = 0; i < n; i++) {
+    const char *dn = nt_str(nt, v[i], "name");
+    if (!dn || !sp_streq(dn, "==")) continue;
+    if (nt_ref(nt, v[i], "receiver") >= 0) return mans;
+    int q = pm[v[i]];
+    while (q >= 0 && nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode && nt_kind(nt, q) != NK_DefNode &&
+           nt_kind(nt, q) != NK_SingletonClassNode)
+      q = pm[q];
+    if (q < 0) continue;                                   /* a top-level def */
+    if (nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode) return mans;
+    const char *cn = class_def_key(c, q);
+    if (!cn) return mans;
+    /* (desugar_builtin_reopen_methods moves a `class Rational` body's def onto Object behind an is_a?(Rational) arm) */
+    if (bx_guard_arm_names(nt, v[i], "Rational")) return mans;
+    if (sp_streq(cn, "Object") || sp_streq(cn, "Kernel")) continue;
+    int k = comp_class_at_ruby_path(c, cn);
+    if (k < 0 || k >= c->nclasses || is_builtin_reopen(c->classes[k].name) || c->classes[k].is_builtin_const ||
+        c->classes[k].is_native_class || class_builtin_superclass(c, k) != -116)
+      return mans;
+  }
+  return mans = 0;
+}
 /* ... Rational#==, which Integer#== and Float#== hand a Rational to. A
-   `class Rational` body's methods are kept on Object. */
+   `class Rational` body's methods are kept on Object, so an == on Object counts unless it cannot be Rational's. */
 static int program_defines_rational_eq(Compiler *c, int id) {
-  return program_defines_eq_on(c, id, "Rational") || program_defines_eq_on(c, id, "Object");
+  return program_defines_eq_on(c, id, "Rational") ||
+         (program_defines_eq_on(c, id, "Object") && object_eq_may_be_rationals(c));
 }
 /* The program defines an == that the compare of an element of the typed
    Array `rt` with a needle of kind `nk` would run. The general Array's

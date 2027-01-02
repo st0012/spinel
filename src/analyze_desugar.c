@@ -54596,7 +54596,7 @@ static const char *const bx_cmp_recv_cls[] = { "String", "Symbol", "Time", "Rati
    counts too. An alias or other call in such a body may define anything:
    it counts as well. Read from the program's text: no class is
    registered yet. */
-static int bx_guard_arm_names(const NodeTable *nt, int def, const char *cls) {
+int bx_guard_arm_names(const NodeTable *nt, int def, const char *cls) {
   int body = nt_ref(nt, def, "body"), bn = 0;
   const int *bb = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
   for (int f = bn > 0 ? bb[0] : -1, g = 0; f >= 0 && nt_kind(nt, f) == NK_IfNode && g < 64; f = nt_ref(nt, f, "subsequent"), g++) {
