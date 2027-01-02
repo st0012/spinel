@@ -1,0 +1,14 @@
+"foo"
+undefined method 'values_at' for an instance of String
+undefined method 'values_at' for an instance of Symbol
+undefined method 'values_at' for an instance of Integer
+undefined method 'values_at' for nil
+undefined method 'values_at' for an instance of Float
+undefined method 'values_at' for true
+undefined method 'values_at' for an instance of Range
+[:z]
+[7]
+[1]
+undefined method 'values_at' for an instance of Regexp
+undefined method 'values_at' for an instance of Rational
+["bc"]
