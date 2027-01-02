@@ -18304,13 +18304,16 @@ sp_RbVal sp_poly_values_at_n(sp_RbVal recv, sp_int n, const sp_RbVal *keys) { re
     for (sp_int i = 0; i < n; i++) sp_PolyArray_push(ix, keys[i]);
     return sp_poly_arr_values_at(recv, ix);
   }
-  /* only a Hash, a MatchData and a program's object (a Struct's) have values_at besides: a String, a Symbol, a
-     number, nil or any other builtin raises NoMethodError, as CRuby does, where a read by `[]` answered its
-     characters */
-  if (!(recv.tag == SP_TAG_OBJ && (sp_poly_is_hash_kind(recv.cls_id) || recv.cls_id == SP_BUILTIN_MATCHDATA ||
-                                   recv.cls_id >= 0)) &&
-      !sp_poly_root_defines("values_at"))
-    sp_raise_poly_nomethod("values_at", recv);
+  /* a String, a Symbol, a number, nil, true or false, a Range, a Regexp, a Rational, a Complex, a Proc and a Time
+     have no values_at: they raise NoMethodError, as CRuby does, where a read by `[]` answered a String's
+     characters. (A Hash, a MatchData, a Struct, Process::Tms and a program's object read by key.) */
+  int no_va = recv.tag == SP_TAG_NIL || recv.tag == SP_TAG_INT || recv.tag == SP_TAG_FLT || recv.tag == SP_TAG_BIGINT ||
+              recv.tag == SP_TAG_BOOL || recv.tag == SP_TAG_SYM || sp_rbval_is_string(recv) ||
+              (recv.tag == SP_TAG_OBJ &&
+               (recv.cls_id == SP_BUILTIN_RANGE || recv.cls_id == SP_BUILTIN_REGEX || recv.cls_id == SP_BUILTIN_RATIONAL ||
+                recv.cls_id == SP_BUILTIN_BIG_RATIONAL || recv.cls_id == SP_BUILTIN_COMPLEX ||
+                recv.cls_id == SP_BUILTIN_PROC || recv.cls_id == SP_BUILTIN_TIME));
+  if (no_va && !sp_poly_root_defines("values_at")) sp_raise_poly_nomethod("values_at", recv);
   sp_PolyArray *out = sp_PolyArray_new(); SP_GC_ROOT(out);
   for (sp_int i = 0; i < n; i++) sp_PolyArray_push(out, sp_poly_index_poly(recv, keys[i]));
   return sp_box_poly_array(out);
