@@ -455,17 +455,52 @@ static int object_eq_may_be_rationals(Compiler *c) {
   v = nt_nodes_of_kind(nt, NK_StringNode, &n);
   for (int i = 0; i < n; i++)
     if (sp_streq(nt_str(nt, v[i], "content"), "==")) return mans;
+  /* (a call that names a method by a value other than a plain Symbol: `alias_method "=" "=", :m` builds ==; a
+     String a *_eval runs may def it) */
+  static const char *const namers[] = { "alias_method", "define_method", "define_singleton_method", "instance_method",
+    "method", "public_method", "singleton_method", "send", "__send__", "public_send", "remove_method", "undef_method",
+    NULL };
+  static const char *const evals[] = { "eval", "class_eval", "module_eval", "instance_eval", "class_exec",
+    "module_exec", "instance_exec", NULL };
+  v = nt_nodes_of_kind(nt, NK_CallNode, &n);
+  for (int i = 0; i < n; i++) {
+    const char *cn = nt_str(nt, v[i], "name");
+    if (!cn) continue;
+    int an = 0, nm = 0, ev = 0;
+    for (int j = 0; namers[j] && !nm; j++) nm = sp_streq(cn, namers[j]);
+    for (int j = 0; evals[j] && !ev; j++) ev = sp_streq(cn, evals[j]);
+    if (!nm && !ev) continue;
+    const int *av = nt_call_args(nt, v[i], &an);
+    if (ev && an > 0) return mans;
+    for (int j = 0; nm && j < an && j < (sp_streq(cn, "alias_method") ? 2 : 1); j++)
+      if (nt_kind(nt, av[j]) != NK_SymbolNode) return mans;
+  }
+  v = nt_nodes_of_kind(nt, NK_AliasMethodNode, &n);
+  for (int i = 0; i < n; i++) {
+    int nn = nt_ref(nt, v[i], "new_name");
+    if (nn < 0 || nt_kind(nt, nn) != NK_SymbolNode) return mans;
+  }
+  /* (a class the program opens under a constant that a write sets, `R = 2r.class; class R`, may be Rational, and
+     a prepend or a block reaches it too) */
+  v = nt_nodes_of_kind(nt, NK_ClassNode, &n);
+  for (int i = 0; i < n; i++) {
+    const char *cn = class_def_key(c, v[i]);
+    if (!cn || eq_const_written(nt, cn)) return mans;
+  }
   v = nt_nodes_of_kind(nt, NK_DefNode, &n);
   for (int i = 0; i < n; i++) {
     const char *dn = nt_str(nt, v[i], "name");
     if (!dn || !sp_streq(dn, "==")) continue;
     if (nt_ref(nt, v[i], "receiver") >= 0) return mans;
+    /* (the def's place: the body of a class, of Kernel, or the top level; a def in a block, a lambda, a method or
+       any other module may be given to Rational) */
     int q = pm[v[i]];
     while (q >= 0 && nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode && nt_kind(nt, q) != NK_DefNode &&
-           nt_kind(nt, q) != NK_SingletonClassNode)
+           nt_kind(nt, q) != NK_SingletonClassNode && nt_kind(nt, q) != NK_BlockNode && nt_kind(nt, q) != NK_LambdaNode)
       q = pm[q];
     if (q < 0) continue;                                   /* a top-level def */
     if (nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode) return mans;
+    if (nt_kind(nt, q) == NK_ModuleNode && !(class_def_key(c, q) && sp_streq(class_def_key(c, q), "Kernel"))) return mans;
     const char *cn = class_def_key(c, q);
     if (!cn) return mans;
     /* (desugar_builtin_reopen_methods moves a `class Rational` body's def onto Object behind an is_a?(Rational) arm) */
