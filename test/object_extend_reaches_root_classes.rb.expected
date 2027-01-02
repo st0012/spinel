@@ -1,0 +1,22 @@
+NoMethodError
+"greet Plain"
+"pair 2"
+true
+NoMethodError
+"greet Sub"
+"own greet Own"
+"ext"
+"ext"
+"ext"
+"inst"
+"ext"
+"inst"
+"ext"
+"greet Plain"
+"greet Sub"
+"greet Object"
+"greet Plain"
+"greet Sub"
+"on"
+NoMethodError
+"base"

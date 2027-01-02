@@ -13524,12 +13524,19 @@ int an_class_parent(Compiler *c, int k) {
 static int class_has_cmethod(Compiler *c, int k) {
   for (int s = 0; k >= 0 && s < c->nscopes; s++)
     if (c->scopes[s].class_id == k && c->scopes[s].is_cmethod) return 1;
+  /* (or a module on its singleton chain, `class Object; extend M; end`: its
+     copies come later, register_extends) */
+  int n = 0;
+  const LrMixin *mx = k >= 0 ? elab_class_mixins(c, k, &n) : NULL;
+  for (int i = 0; i < n; i++)
+    if (mx[i].kind == LR_EXTEND || mx[i].kind == LR_SG_PREPEND) return 1;
   return 0;
 }
 /* A class that names no superclass is Object's subclass, as `class K <
    Object` says, and Object is BasicObject's: where the program reopens
    Object or BasicObject with a singleton method (`class Object; def
-   self.m`), K's singleton chain reaches it, with K as self */
+   self.m`) or a singleton mixin (`class Object; extend M`), K's singleton
+   chain reaches it, with K as self */
 static void object_reopen_root_parents(Compiler *c) {
   int obj = comp_core_class(c, CORE_OBJECT), bo = comp_core_class(c, CORE_BASIC_OBJECT);
   if (!class_has_cmethod(c, obj) && !class_has_cmethod(c, bo)) return;
