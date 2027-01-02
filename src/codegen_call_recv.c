@@ -437,7 +437,7 @@ static int eq_const_written(const NodeTable *nt, const char *cn) {
   return 0;
 }
 /* May an == that the program keeps on Object be a `class Rational` body's? Only a def of == in the body of Object,
-   Kernel or a class of the program's own, or at the top level, is known not to be. A def in any other body (a builtin
+   or a class of the program's own, or at the top level, is known not to be. A def in any other body (a builtin
    reopened by its name or by a constant that holds it), or a Symbol or String that names == (an alias, a
    define_method, a send), may be Rational's. */
 static int object_eq_may_be_rationals(Compiler *c) {
@@ -492,7 +492,7 @@ static int object_eq_may_be_rationals(Compiler *c) {
     const char *dn = nt_str(nt, v[i], "name");
     if (!dn || !sp_streq(dn, "==")) continue;
     if (nt_ref(nt, v[i], "receiver") >= 0) return mans;
-    /* (the def's place: the body of a class, of Kernel, or the top level; a def in a block, a lambda, a method or
+    /* (the def's place: the body of a class or the top level; a def in a block, a lambda, a method or
        any other module may be given to Rational) */
     int q = pm[v[i]];
     while (q >= 0 && nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode && nt_kind(nt, q) != NK_DefNode &&
@@ -500,12 +500,13 @@ static int object_eq_may_be_rationals(Compiler *c) {
       q = pm[q];
     if (q < 0) continue;                                   /* a top-level def */
     if (nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode) return mans;
-    if (nt_kind(nt, q) == NK_ModuleNode && !(class_def_key(c, q) && sp_streq(class_def_key(c, q), "Kernel"))) return mans;
+    /* (a module's def, Kernel's too, may be Rational's: `Rational.prepend(Kernel)`) */
+    if (nt_kind(nt, q) == NK_ModuleNode) return mans;
     const char *cn = class_def_key(c, q);
     if (!cn) return mans;
     /* (desugar_builtin_reopen_methods moves a `class Rational` body's def onto Object behind an is_a?(Rational) arm) */
     if (bx_guard_arm_names(nt, v[i], "Rational")) return mans;
-    if (sp_streq(cn, "Object") || sp_streq(cn, "Kernel")) continue;
+    if (sp_streq(cn, "Object")) continue;
     /* (a class whose constant a write sets, `R = 2r.class`, may be Rational: `class R` reopens it) */
     if (eq_const_written(nt, cn)) return mans;
     int k = comp_class_at_ruby_path(c, cn);
